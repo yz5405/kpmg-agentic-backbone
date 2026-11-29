@@ -27,6 +27,20 @@ def evidence(chunk, text, **metadata):
     return {"text": text, "metadata": {**META, "chunk_id": chunk, **metadata}}
 
 
+def test_live_case_five_requires_answer_and_micron_citations():
+    from scripts.run_joint_e2e import verdict
+
+    joint = {"retrieval_called": True, "precheck": {"targets": [{"ticker": "MU", "status": "hit"}]}}
+    response = {"status": "SUCCESS", "answer": "Micron disclosure [1].", "llm_calls": 1, "citations": [
+        {"ticker": "MU", "source_url": META["source_url"],
+         "accession_number": META["accession_number"], "chunk_id": "section-1"},
+    ]}
+    assert verdict(5, {}, joint, False)[0] == "PASS"
+    assert verdict(5, {}, joint, False, live_llm=True)[0] == "FAIL"
+    assert verdict(5, {**response, "citations": []}, joint, False, live_llm=True)[0] == "FAIL"
+    assert verdict(5, response, joint, False, live_llm=True)[0] == "PASS"
+
+
 def test_financial_validation_retains_consolidated_quarter_only():
     valid = evidence("q", TABLE, is_table=True)
     alternatives = [

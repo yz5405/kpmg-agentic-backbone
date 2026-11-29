@@ -1,6 +1,7 @@
 """Coverage-scoped RAG retrieval for the joint integration."""
 
 import re
+from itertools import product
 from time import perf_counter
 
 from agent.joint_evidence import financial_inputs, is_quarter_cloud_drivers, quarter_cloud_evidence, scope_annual_evidence
@@ -12,6 +13,8 @@ from agent.tools.rag_tool import _to_evidence
 _POSSESSIVE = re.compile(r"\b([A-Z][\w-]+)[’']s\b")
 _LATEST_QUARTER = re.compile(r"\b(?:latest|last|most recent)\s+(?:fiscal\s+)?quarter\b", re.I)
 _YOY = re.compile(r"\b(year over year|year-over-year|yoy|by what percentage)\b", re.I)
+_DIFFERENCE = re.compile(r"\b(?:difference between|revenue difference|how much (?:more|less|higher|lower))\b", re.I)
+_PLAIN_COMPARISON = re.compile(r"^\s*compare\b|\b(?:versus|vs\.?)\s", re.I)
 _PAUSED_GRAPH_TICKERS = {"CAH", "INTC"}
 _GRAPH_FILING_ABSENT = {"AMZN"}  # Confirmed for the current Neo4j graph only.
 _EXHIBIT = re.compile(r"\bexhibit\s+21\b", re.I)
@@ -79,7 +82,46 @@ def _graph_filters(state, precheck):
     return filters
 
 
-def run_joint_retrieval(state, trace_id, graph_enabled, tools=None):
+def run_joint_retrieval(state, trace_id, graph_enabled, tools=None, *, legacy_arm=None):
+    result = _retrieve(state, trace_id, graph_enabled, tools, legacy_arm)
+    if result["status"] != "SUCCESS":
+        return result
+
+    trace = result["joint_trace"]
+    periods = trace["precheck"]["periods"]
+    dimensions = {
+        field: periods[key] for key, field in (
+            ("fiscal_years", "fiscal_year"), ("fiscal_periods", "fiscal_period"),
+            ("period_ends", "reporting_period_end"),
+        ) if len(periods.get(key) or []) > 1
+    }
+    if not dimensions:
+        return result
+
+    tickers = list(dict.fromkeys(
+        entity["ticker"] for entity in trace["precheck"]["entities"] if entity.get("ticker")
+    ))
+    if len(tickers) > 1:
+        dimensions = {"ticker": tickers, **dimensions}
+    derived_fields = {"fiscal_year": "evidence_fiscal_year", "reporting_period_end": "period_end"}
+    covered = set()
+    for row in result["evidence"]:
+        metadata = row["metadata"]
+        context = row.get("derived_context", {})
+        covered.add(tuple(context.get(derived_fields.get(field), metadata.get(field)) for field in dimensions))
+    missing = [dict(zip(dimensions, scope)) for scope in product(*dimensions.values()) if scope not in covered]
+    if missing:
+        trace["missing_periods"] = missing
+        periods_text = "; ".join(
+            " ".join(f"FY{value}" if key == "fiscal_year" else str(value) for key, value in scope.items())
+            for scope in missing
+        )
+        notice = f"No verified evidence was found for the requested reporting periods: {periods_text}."
+        result["retrieval_limitation"] = " ".join(filter(None, [result.get("retrieval_limitation"), notice]))
+    return result
+
+
+def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm):
     started = perf_counter()
     result = {
         "status": "NO_EVIDENCE", "evidence": [], "retrieval_attempts": [],
@@ -205,12 +247,17 @@ def run_joint_retrieval(state, trace_id, graph_enabled, tools=None):
         _, intent = select_tool(
             state["query"], None if question_type == "relationship" else question_type, precheck["filters"],
         )
-        comparison = len(subqueries) > 1 and bool(re.search(r"\b(compare|comparison|versus)\b", state["query"], re.I))
+        query = state["query"]
+        difference = len(subqueries) > 1 and _DIFFERENCE.search(query)
+        yoy = _YOY.search(query)
+        plain_comparison = (len(subqueries) > 1 and _PLAIN_COMPARISON.search(query)
+                            and not re.search(r"\b(?:calculate|compute|sum|difference|combined|rank|highest|lowest|growth rate|percentage change)\b", query, re.I))
         periods = precheck["periods"].get("period_ends") or []
-        if intent == "unsupported_calculation" or comparison or _YOY.search(state["query"]):
+        latest_revenue_comparison = (plain_comparison and _LATEST_QUARTER.search(query)
+                                     and re.search(r"\brevenue\b", query, re.I))
+        if difference or latest_revenue_comparison or yoy or (intent == "unsupported_calculation" and not plain_comparison):
             accepted = financial_inputs(accepted, state["query"], periods)
-            operation = "yoy" if _YOY.search(state["query"]) else "difference" if comparison or re.search(
-                r"\bdifference between\b", state["query"], re.I) else None
+            operation = "yoy" if yoy else "difference" if difference or latest_revenue_comparison else None
             computed = None
             if precheck["status"] == "all_hit":
                 computed = calculate(accepted, operation, precheck["filters"]["ticker"])
@@ -229,13 +276,19 @@ def run_joint_retrieval(state, trace_id, graph_enabled, tools=None):
             accepted = quarter_cloud_evidence(accepted, periods)
         trace["calculation_status"] = result.get("calculation_status", "not_required")
         trace["calculation_reason"] = result.get("calculation_reason")
-        if (tools and not primary_attempt and "graph" in tools and intent == "narrative"
+        fallback = None
+        if (tools and legacy_arm in tools and intent in {"financial", "narrative"}
+                and envelope["evidence_status"] in {"weak", "empty"}):
+            fallback = legacy_arm
+        elif (tools and "graph" in tools and intent == "narrative"
                 and graph_filters.get("ticker")
                 and re.search(r"\b(?:competiti\w*|disclosure\w*|risk\w*)\b", state["query"], re.I)
-                and not is_quarter_cloud_drivers(state["query"])
-                and precheck["status"] != "partial"
                 and (not accepted or envelope["evidence_status"] in {"weak", "empty"})):
-            alternate = run_tool_selection(graph_state, {"graph": tools["graph"]}, trace_id, route=("graph", "narrative"))
+            fallback = "graph"
+        if (fallback and not primary_attempt
+                and not is_quarter_cloud_drivers(state["query"])
+                and precheck["status"] != "partial" and not result.get("calculation_status")):
+            alternate = run_tool_selection(graph_state, {fallback: tools[fallback]}, trace_id, route=(fallback, intent))
             vector_attempt = {"tool": "vector", "outcome": "accepted" if accepted else "insufficient_evidence",
                               "returned_count": len(rows), "accepted_count": len(accepted),
                               "evidence_status": envelope["evidence_status"],

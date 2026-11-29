@@ -61,6 +61,60 @@ def test_answer_and_metadata_preservation():
     assert EVIDENCE[0]["metadata"]["fact_id"] == "f1"
 
 
+@pytest.mark.parametrize("answer,ids,expected", [
+    ("Revenue was $1 million [1].", [1], "ERROR"),
+    ("Revenue was $1M [1].", [1], "ERROR"),
+    ("Revenue was 123 billion USD [1].", [1], "ERROR"),
+    ("Revenue was 123 million EUR [1].", [1], "ERROR"),
+    ("Revenue was 123 million USD [2]. A source is available [1].", [1, 2], "ERROR"),
+    ("Revenue was 0.123 billion USD [1].", [1], "SUCCESS"),
+    ("Revenue was $123 million [1].", [1], "SUCCESS"),
+    ("Revenue was $123M [1].", [1], "SUCCESS"),
+])
+def test_reported_amount_must_match_a_citation_in_the_same_sentence(answer, ids, expected):
+    rows = [*EVIDENCE, {**EVIDENCE[0], "text": "Revenue was 20 million USD."}]
+    result = generator(FakeClient(completion(answer, ids)), attempts=1)({**STATE, "evidence": rows})
+    assert result["status"] == expected
+
+
+def test_amount_validation_uses_derived_passage_and_its_scale():
+    row = {**EVIDENCE[0], "derived_context": {
+        "answer_text": "Quarterly revenue (USD millions, three months ended March 31, 2026): $82,886.",
+    }}
+    bad = completion("Revenue was $123 million [1].")
+    good = completion("Revenue was $82.886 billion [1].")
+    result = generator(FakeClient(bad, good))({**STATE, "evidence": [row]})
+    assert result["status"] == "SUCCESS" and result["llm_calls"] == 2
+    assert result["answer"] == "Revenue was $82.886 billion [1]."
+
+
+@pytest.mark.parametrize("source,answer,expected", [
+    ("Revenue was $123 million. Operating income was $1 million.", "Revenue was $1 million [1].", "ERROR"),
+    ("Revenue was $123 million and operating income was $1 million.", "Revenue was 1,000,000 [1].", "ERROR"),
+    ("Revenue was $123 million. Operating income was $1 million.", "Operating income was $1 million [1].", "SUCCESS"),
+    ("(In millions of USD)\n| Revenue | 123 |", "Revenue was $123 million [1].", "SUCCESS"),
+    ("(In millions)\n| Net sales | 123 |", "Revenue was 123 million [1].", "SUCCESS"),
+    ("(In millions)\n| Revenue | 123 |", "Revenue was $123 million [1].", "ERROR"),
+    ("(In millions of USD)\n| Operating income | 123 |", "Revenue was $123 million [1].", "ERROR"),
+])
+def test_financial_amount_matches_metric_and_explicit_table_units(source, answer, expected):
+    rows = [{**EVIDENCE[0], "text": source}]
+    result = generator(FakeClient(completion(answer)), attempts=1)({**STATE, "evidence": rows})
+    assert result["status"] == expected
+
+
+def test_amount_citation_must_support_its_explicit_fiscal_year():
+    rows = [
+        {"text": "FY2024 revenue was $123 million.", "metadata": {"fiscal_year": 2024}},
+        {"text": "Revenue was $456 million.", "metadata": {"fiscal_year": 2025}},
+    ]
+    bad = completion("FY2025 revenue was $123 million [1] [2].", ids=[1, 2])
+    good = completion("FY2025 revenue was $456 million [2].", ids=[2])
+    result = generator(FakeClient(bad, good))({**STATE, "evidence": rows})
+    assert result["status"] == "SUCCESS" and result["llm_calls"] == 2
+    assert result["answer"] == "FY2025 revenue was $456 million [2]."
+
+
 @pytest.mark.parametrize("status,evidence,error", [
     ("NO_EVIDENCE", [], None), ("SUCCESS", [], None),
     ("ERROR", EVIDENCE, "retrieval failed"),
@@ -308,3 +362,51 @@ def test_financial_evaluator_reads_frozen_markdown_income_statement():
     assert evaluate_financial_evidence(rag_evidence=[evidence], **args) == [evidence]
     wrong_date = {**evidence, "text": evidence["text"].replace("March 31", "March 30")}
     assert evaluate_financial_evidence(rag_evidence=[wrong_date], **args) == []
+
+
+@pytest.mark.parametrize("answer,expected", [
+    ("FY2024 revenue was $123M [1].", True),
+    ("FY2025 revenue was $456M [1].", True),
+    ("FY2025 revenue was $123M [1].", False),
+    ("FY2024 operating income was $123M [1].", False),
+    ("FY2024 revenue was $124M [1].", False),
+    ("FY2024 revenue was 123 million EUR [1].", False),
+    ("FY2024 and FY2025 revenue was $123M [1].", False),
+    ("Apple FY2024 revenue was $123M [1].", False),
+])
+def test_same_citation_facts_bind_company_metric_unit_and_year(answer, expected):
+    from agent.answer_amounts import supported_answer_amounts
+
+    assert supported_answer_amounts(answer, [{
+        "id": 1, "text": "FY2024 revenue was $123M. FY2025 revenue was $456M.",
+        "metadata": {"ticker": "MSFT", "company_name": "Microsoft Corporation"},
+    }]) is expected
+
+
+def test_ambiguous_comparative_clause_does_not_certify_fiscal_year():
+    from agent.answer_amounts import supported_answer_amounts
+
+    assert not supported_answer_amounts("FY2025 revenue was $123M [1].", [{
+        "id": 1, "text": "FY2025 revenue was $456M, up from $123M in the prior year.",
+    }])
+
+
+@pytest.mark.parametrize("end,expected", [("March 31, 2025", True), ("March 31, 2024", False)])
+def test_cited_amount_binds_explicit_reporting_date(end, expected):
+    from agent.answer_amounts import supported_answer_amounts
+
+    assert supported_answer_amounts(f"Revenue for the quarter ended {end} was $456M [1].", [{
+        "id": 1, "text": "Revenue for the quarter ended March 31, 2025 was $456M.",
+    }]) is expected
+
+
+def test_verified_table_values_keep_independent_reporting_dates():
+    from agent.answer_amounts import supported_answer_amounts
+
+    passages = [{"id": 1, "text": "Revenue table", "financial_input": {
+        "metric": "revenue", "unit": "USD millions", "as_reported": "$456",
+        "comparative_as_reported": "$123", "period_end": "2025-03-31",
+        "comparative_period_end": "2024-03-31",
+    }}]
+    assert supported_answer_amounts("Revenue for the quarter ended March 31, 2024 was $123M [1].", passages)
+    assert not supported_answer_amounts("Revenue for the quarter ended March 31, 2025 was $123M [1].", passages)

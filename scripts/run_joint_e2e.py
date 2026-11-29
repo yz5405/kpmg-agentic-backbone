@@ -36,7 +36,7 @@ def execute(case, question, graph):
     return {**response.json(), "runner_pid": os.getpid()}
 
 
-def verdict(case, response, joint, compare_equal):
+def verdict(case, response, joint, compare_equal, *, live_llm=False):
     pre = joint.get("precheck") or {}
     state = pre.get("status")
     called = joint.get("retrieval_called", False)
@@ -75,7 +75,20 @@ def verdict(case, response, joint, compare_equal):
                 "FAIL", "Comparison did not cite the expected filing periods")
         return "BLOCKED", "Two real subqueries returned both tickers; deterministic comparison calculator is unavailable"
     if case == 5:
-        return ("PASS", "Mircon resolved to MU and real retrieval ran") if targets == {"MU"} and called else ("FAIL", "MU typo resolution or retrieval failed")
+        if targets != {"MU"} or not called:
+            return "FAIL", "MU typo resolution or retrieval failed"
+        if not live_llm:
+            return "PASS", "Mircon resolved to MU and real retrieval ran"
+        citations = response.get("citations") or []
+        if response.get("status") != "SUCCESS" or not answer or not response.get("llm_calls"):
+            return "FAIL", "Expected a live answer for MU"
+        if not citations or any(
+            citation.get("ticker") != "MU" or not citation.get("source_url")
+            or not citation.get("accession_number") or not citation.get("chunk_id")
+            for citation in citations
+        ):
+            return "FAIL", "Expected SEC evidence citations for MU"
+        return "PASS", "Live answer returned with MU SEC citations"
     if case == 12:
         if response.get("calculation_status") == "completed":
             return ("PASS", "Deterministic 18.3% YoY growth with SEC citations") if (
@@ -182,7 +195,7 @@ def main():
                     for row in evidence
                 ],
             }
-        outcome, reason = verdict(number, response, joint, compare_equal)
+        outcome, reason = verdict(number, response, joint, compare_equal, live_llm=args.live_llm)
         records.append({
             **item, "trace_id": response.get("trace_id"), "index_version": meta["index_version"],
             "backend": "chroma", "hnsw_persisted_meta": meta.get("hnsw_persisted"),

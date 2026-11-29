@@ -5,6 +5,7 @@ import re
 import time
 from copy import deepcopy
 
+from agent.answer_amounts import supported_answer_amounts
 from agent.llm_client import ChatCompletionClient, Completion, CompletionError
 
 SYSTEM_PROMPT = """You answer financial questions using ONLY the supplied evidence.
@@ -18,6 +19,8 @@ For SUCCESS, use inline references such as [1] in the answer and list exactly
 the referenced IDs in citation_ids. At least one valid reference is required.
 If coverage_notice is present, explain the missing coverage.
 For financial figures, state the reporting period supported by the cited evidence.
+Put the supporting citation in the same sentence as each figure. Use exact
+reported amounts with their currency or scale, and avoid new calculations.
 For NO_EVIDENCE, use an empty citation_ids list. Never output source metadata."""
 
 
@@ -49,8 +52,13 @@ class AnswerGenerator:
                         for i, item in enumerate(evidence, 1)]
             payload_data = {"question": state["query"], "evidence": passages}
             precheck = (state.get("joint_trace") or {}).get("precheck") or {}
+            notices = []
             if precheck.get("status") == "partial":
-                payload_data["coverage_notice"] = precheck["message"]
+                notices.append(precheck["message"])
+            if (state.get("joint_trace") or {}).get("missing_periods"):
+                notices.append(state["retrieval_limitation"])
+            if notices:
+                payload_data["coverage_notice"] = " ".join(notices)
             payload = json.dumps(payload_data, ensure_ascii=False)
             if len(payload) > self.max_context_chars:
                 raise ValueError("context exceeds configured limit")
@@ -111,6 +119,15 @@ class AnswerGenerator:
                 if not answer.strip() or not ids or refs != set(ids):
                     raise ValueError("Answer references must match citations")
                 unique_ids = list(dict.fromkeys(ids))
+                cited_passages = [
+                    {**passages[i - 1], "financial_input": evidence[i - 1].get("derived_context", {}).get("financial_input"),
+                     "fiscal_year": evidence[i - 1].get("derived_context", {}).get(
+                        "evidence_fiscal_year", passages[i - 1]["metadata"].get("fiscal_year"),
+                    )}
+                    for i in unique_ids
+                ]
+                if not supported_answer_amounts(answer, cited_passages):
+                    raise ValueError("Reported amounts must match the cited evidence")
                 driver_ids = {
                     index for index, item in enumerate(evidence, 1)
                     if item.get("metadata", {}).get("answer_evidence_role") == "quarter_driver"

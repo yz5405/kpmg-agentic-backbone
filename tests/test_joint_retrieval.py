@@ -279,3 +279,135 @@ def test_explicit_calendar_date_routes_structured_without_inferred_fiscal_year()
     filters = {"ticker": "AAPL", "reporting_period_end": explicit_period_end(query)}
     assert filters["reporting_period_end"] == "2026-03-31"
     assert select_tool(query, None, filters) == ("structured", "financial")
+
+
+@pytest.fixture
+def joint_api(monkeypatch, rag_interfaces):
+    from fastapi.testclient import TestClient
+    from api import main
+
+    for key, value in {
+        "KPMG_RAG_BACKEND": "real", "KPMG_COVERAGE_PRECHECK": "1",
+        "KPMG_GRAPHRAG_ENABLED": "1", "KPMG_TOOL_SELECTION": "legacy",
+        "KPMG_ANSWER_ENABLED": "0", "KPMG_QUERY_LLM_ENABLED": "0",
+    }.items():
+        monkeypatch.setenv(key, value)
+    coverage, vector = rag_interfaces
+    coverage.extract_request.return_value = {"companies": ["Microsoft"]}
+    coverage.check_coverage.return_value = {
+        "status": "all_hit", "targets": [
+            {"ticker": "MSFT", "status": "hit", "accessions": ["0001193125-26-191507"]},
+        ],
+        "entities": [{"ticker": "MSFT"}], "message": "ok",
+    }
+    vector.return_value = {"results": [], "evidence_status": "empty", "weak_reasons": []}
+    return main, TestClient(main.app), coverage
+
+
+@pytest.mark.parametrize("arm", ["graph", "structured"])
+def test_joint_api_runs_configured_legacy_fallback(joint_api, monkeypatch, arm):
+    main, client, _ = joint_api
+    monkeypatch.setenv("KPMG_GRAPHRAG_ARM", arm)
+    backend = Mock(return_value=[])
+    monkeypatch.setattr(main, f"retrieve_{arm}_evidence", backend)
+
+    response = client.post("/query", json={"query": "Explain Microsoft business strategy", "trace_id": "legacy"})
+
+    assert response.status_code == 200
+    backend.assert_called_once()
+    assert backend.call_args.kwargs["trace_id"] == "legacy"
+    result = response.json()
+    assert result["status"] == "NO_EVIDENCE"
+    assert [attempt["tool"] for attempt in result["retrieval_attempts"]] == ["vector", arm]
+
+
+@pytest.mark.parametrize("years, missing", [([2025], [{"fiscal_year": 2024}]), ([2024, 2025], [])])
+def test_joint_api_discloses_missing_reporting_periods(joint_api, monkeypatch, years, missing):
+    main, client, coverage = joint_api
+    monkeypatch.setenv("KPMG_GRAPHRAG_ARM", "graph")
+    coverage.extract_request.return_value["fiscal_years"] = [2024, 2025]
+    backend = Mock(return_value=[
+        {"text": f"Competition disclosure for FY{year}", "metadata": {
+            "ticker": "MSFT", "fiscal_year": year, "form": "10-K", "section_id": f"s{year}",
+            "accession_number": "0001193125-26-191507",
+            "source_url": "https://www.sec.gov/Archives/edgar/data/789019/000119312526191507/sec.htm",
+        }}
+        for year in years
+    ])
+    monkeypatch.setattr(main, "retrieve_graph_evidence", backend)
+
+    response = client.post("/query", json={
+        "query": "What disclosures about competition did Microsoft publish in FY2024 and FY2025?",
+    })
+
+    assert response.status_code == 200
+    assert backend.call_args.kwargs["filters"]["fiscal_year"] == [2024, 2025]
+    result = response.json()
+    assert result["status"] == "SUCCESS"
+    assert len(result["evidence"]) == len(years)
+    assert result["joint_trace"].get("missing_periods", []) == missing
+    if missing:
+        assert "FY2024" in result["retrieval_limitation"]
+    else:
+        assert result["retrieval_limitation"] is None
+
+
+def test_joint_api_checks_each_company_and_year(joint_api, monkeypatch):
+    main, client, coverage = joint_api
+    monkeypatch.setenv("KPMG_GRAPHRAG_ARM", "graph")
+    coverage.extract_request.return_value = {"companies": ["Microsoft", "Apple"], "fiscal_years": [2024, 2025]}
+    coverage.check_coverage.return_value["entities"].append({"ticker": "AAPL"})
+    backend = Mock(return_value=[
+        {"text": "Competition disclosure", "metadata": {
+            "ticker": ticker, "fiscal_year": year, "form": "10-K", "section_id": "risk",
+            "source_url": "https://www.sec.gov/Archives/edgar/data/789019/000119312526191507/sec.htm",
+        }}
+        for ticker, year in [("MSFT", 2024), ("AAPL", 2025)]
+    ])
+    monkeypatch.setattr(main, "retrieve_graph_evidence", backend)
+    response = client.post("/query", json={
+        "query": "What disclosures about competition did Microsoft and Apple publish in FY2024 and FY2025?",
+    })
+    assert response.status_code == 200
+    result = response.json()
+    assert result["status"] == "SUCCESS" and len(result["evidence"]) == 2
+    assert result["joint_trace"]["missing_periods"] == [
+        {"ticker": "MSFT", "fiscal_year": 2025}, {"ticker": "AAPL", "fiscal_year": 2024},
+    ]
+    assert "MSFT FY2025; AAPL FY2024" in result["retrieval_limitation"]
+
+
+@pytest.mark.parametrize("query,expected", [
+    ("Compare Microsoft and Apple revenue.", None),
+    ("What was the difference between Microsoft and Apple revenue?", "completed"),
+])
+def test_joint_comparison_only_calculates_explicit_difference(rag_interfaces, query, expected):
+    from tests.test_joint_review import META, TABLE
+
+    coverage, vector = rag_interfaces
+    records = [
+        ("MSFT", "0001193125-26-191507", "789019", TABLE),
+        ("AAPL", "0000320193-26-000013", "320193", TABLE.replace("$82,886", "$75,000")),
+    ]
+    coverage.extract_request.return_value = {"companies": ["Microsoft", "Apple"], "period_ends": ["2026-03-31"]}
+    coverage.check_coverage.return_value = {
+        "status": "all_hit",
+        "targets": [{"ticker": ticker, "status": "hit", "accessions": [accession]} for ticker, accession, _, _ in records],
+        "entities": [{"ticker": ticker} for ticker, _, _, _ in records],
+        "message": "covered",
+    }
+    vector.return_value = {
+        "results": [{
+            "text": table, "form": "10-Q",
+            "metadata": {**META, "ticker": ticker, "accession_number": accession, "is_table": True,
+                         "chunk_id": ticker, "source_url": f"https://www.sec.gov/Archives/edgar/data/{cik}/{accession.replace('-', '')}/filing.htm"},
+        } for ticker, accession, cik, table in records],
+        "subqueries": [{}, {}], "skipped": [], "evidence_status": "ok", "weak_reasons": [],
+    }
+    result = run_joint_retrieval(state(query), "compare", False)
+    assert result["status"] == "SUCCESS" and len(result["evidence"]) == 2
+    assert result.get("calculation_status") == expected
+    if expected:
+        assert "7,886" in result["answer"] and len(result["citations"]) == 2
+    else:
+        assert result.get("answer") is None

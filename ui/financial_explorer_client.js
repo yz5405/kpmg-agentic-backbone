@@ -38,6 +38,11 @@
       liveMessage(result.answer || result.error || explanation);
       const panel = document.createElement("div");
       panel.className = "sub";
+      if (result.answer && result.joint_trace?.missing_periods?.length) {
+        const notice = document.createElement("p");
+        notice.textContent = result.retrieval_limitation;
+        panel.append(notice);
+      }
       const detail = document.createElement("p");
       const usage = result.token_usage?.total_tokens;
       detail.textContent = [

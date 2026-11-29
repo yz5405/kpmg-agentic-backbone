@@ -41,13 +41,19 @@ def _retrieve_evidence(search, query: str, filters: dict | None, top_k: int, tra
     # Only ticker is documented as list-valued. Preserve all other requested
     # scopes using scalar searches and the same caller trace ID.
     split_keys = [key for key, value in retrieval_filters.items() if key != "ticker" and isinstance(value, list)]
-    rows = []
+    evidence = []
     for values in product(*(retrieval_filters[key] for key in split_keys)):
         scope = {**retrieval_filters, **dict(zip(split_keys, values))}
         if scope.get("reporting_period_end") and not scope.get("fiscal_year"):
             scope.pop("fiscal_period", None)
-        rows.extend(search(query=query, filters=scope, top_k=top_k, trace_id=trace_id))
-    evidence = [_to_evidence(row) for row in rows]
+        rows = search(query=query, filters=scope, top_k=top_k, trace_id=trace_id)
+        for row in rows:
+            item = _to_evidence(row)
+            for key in split_keys:
+                # The backend applies fiscal filters even when its rows omit fiscal labels.
+                if key.startswith("fiscal_") and key in scope and item["metadata"].get(key) is None:
+                    item["metadata"][key] = scope[key]
+            evidence.append(item)
     for item in evidence:
         metadata = item["metadata"]
         if not metadata.get("source_url"):
