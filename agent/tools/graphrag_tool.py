@@ -1,6 +1,7 @@
 """Adapt GraphRAG retrieval to Agent evidence."""
 
 import re
+from itertools import product
 
 from agent.tools.rag_tool import _to_evidence
 
@@ -33,10 +34,26 @@ def _retrieve_evidence(search, query: str, filters: dict | None, top_k: int, tra
     from graphrag.contract import FilterNotSupportedError
 
     retrieval_filters = {key: value for key, value in (filters or {}).items() if value is not None}
-    if retrieval_filters.keys() - {"ticker", "form", "fiscal_year", "fiscal_period"}:
-        raise FilterNotSupportedError("Agent GraphRAG supports ticker, form, fiscal_year and fiscal_period")
-    rows = search(query=query, filters=retrieval_filters, top_k=top_k, trace_id=trace_id)
-    evidence = [_to_evidence(row) for row in rows]
+    if retrieval_filters.keys() - {"ticker", "form", "fiscal_year", "fiscal_period", "reporting_period_end", "section"}:
+        raise FilterNotSupportedError("Agent GraphRAG does not support this filter")
+    if "section" in retrieval_filters:
+        retrieval_filters["section"] = re.sub(r"[\s_-]+", "-", retrieval_filters["section"].strip().lower())
+    # Only ticker is documented as list-valued. Preserve all other requested
+    # scopes using scalar searches and the same caller trace ID.
+    split_keys = [key for key, value in retrieval_filters.items() if key != "ticker" and isinstance(value, list)]
+    evidence = []
+    for values in product(*(retrieval_filters[key] for key in split_keys)):
+        scope = {**retrieval_filters, **dict(zip(split_keys, values))}
+        if scope.get("reporting_period_end") and not scope.get("fiscal_year"):
+            scope.pop("fiscal_period", None)
+        rows = search(query=query, filters=scope, top_k=top_k, trace_id=trace_id)
+        for row in rows:
+            item = _to_evidence(row)
+            for key in split_keys:
+                # The backend applies fiscal filters even when its rows omit fiscal labels.
+                if key.startswith("fiscal_") and key in scope and item["metadata"].get(key) is None:
+                    item["metadata"][key] = scope[key]
+            evidence.append(item)
     for item in evidence:
         metadata = item["metadata"]
         if not metadata.get("source_url"):
