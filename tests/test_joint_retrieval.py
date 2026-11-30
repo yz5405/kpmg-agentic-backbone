@@ -215,7 +215,11 @@ def test_graph_filters_preserve_multiple_fiscal_years():
     assert filters == {"ticker": ["MSFT", "AAPL"], "fiscal_year": [2024, 2025], "fiscal_period": "Q3"}
 
 
-@pytest.mark.parametrize("graph_reply", [[], ConnectionError()])
+@pytest.mark.parametrize("graph_reply", [
+    [], ConnectionError(), {"evidence": [], "decisions": [{
+        "status": "abstain", "reason": "missing_fact", "request_id": "no-fact", "results": [],
+    }]},
+])
 def test_failed_graph_fallback_preserves_accepted_vector(rag_interfaces, graph_reply):
     coverage, vector = rag_interfaces
     accession = "0001193125-26-191507"
@@ -411,3 +415,53 @@ def test_joint_comparison_only_calculates_explicit_difference(rag_interfaces, qu
         assert "7,886" in result["answer"] and len(result["citations"]) == 2
     else:
         assert result.get("answer") is None
+
+
+@pytest.mark.parametrize("cik,years,expected", [
+    ("0001018724", None, True),
+    ("0001018724", [2026], False),
+    ("0000000000", None, False),
+])
+def test_amazon_exclusion_can_be_overridden_by_arm_snapshot(rag_interfaces, cik, years, expected):
+    coverage, _ = rag_interfaces
+    coverage.extract_request.return_value = {"companies": ["Amazon"], "fiscal_years": years}
+    coverage.check_coverage.return_value = {
+        "status": "unresolved", "targets": [], "entities": [], "message": "Unavailable in RAG.",
+    }
+    graph = Mock(return_value=[])
+    request = {**state("What claims did Amazon disclose about competition?"),
+               "filters": {"ticker": "AMZN"}, "question_type": None}
+    result = run_joint_retrieval(request, "amazon", True, {"graph": graph}, graph_corpus={
+        "corpus_version": "test", "filers": [{"ticker": "AMZN", "cik": cik, "filings": 20}],
+    })
+    assert graph.called == expected
+    assert result["joint_trace"]["graph_route_outcome"] == (
+        "no_matching_evidence" if expected else "no_filing_coverage"
+    )
+
+
+@pytest.mark.parametrize("ticker,expected", [("AMZN", True), ("INTC", False), ("CAH", False)])
+def test_snapshot_routes_only_nonpaused_and_keeps_clarify_candidates_out(rag_interfaces, ticker, expected):
+    coverage, _ = rag_interfaces
+    coverage.extract_request.return_value = {"companies": [ticker]}
+    coverage.check_coverage.return_value = {
+        "status": "unresolved", "targets": [], "entities": [], "message": "Unavailable in RAG.",
+    }
+    graph = Mock(return_value={"evidence": [], "decisions": [{
+        "status": "clarify", "reason": "ambiguous", "request_id": "r1", "arm": "graph",
+        "graphrag_commit": "g1", "results": [{"text": "candidate"}],
+    }]})
+    request = {**state(f"What claims did {ticker} disclose about competition?"),
+               "filters": {"ticker": ticker}, "question_type": None}
+    result = run_joint_retrieval(request, "live", True, {"graph": graph}, coverage_snapshot={
+        "graph": {"available": True, "corpus_version": "current", "filers": [
+            {"ticker": ticker, "cik": "0001018724", "filings": 1}]},
+        "structured": {"available": True, "filers": []},
+    })
+    assert graph.called == expected
+    assert not result["evidence"]
+    if expected:
+        assert result["joint_trace"]["graph_route_outcome"] == "clarify"
+        assert result["retrieval_attempts"][0]["backend_decisions"][0]["reason"] == "ambiguous"
+    else:
+        assert result["joint_trace"]["graph_coverage_status"] == "paused"

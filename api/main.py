@@ -1,3 +1,8 @@
+import asyncio
+from math import isfinite
+
+import anyio
+from contextlib import suppress
 import os
 import uuid
 from contextlib import asynccontextmanager
@@ -12,17 +17,40 @@ from starlette.concurrency import run_in_threadpool
 
 from agent.answer_node import AnswerConfigurationError
 from agent.chroma_warmup import warm_chroma
+from agent.graphrag_coverage import CoverageCache
 from agent.integration import run_integrated_agent
 from agent.tools.rag_tool import retrieve_evidence_result
 from agent.routing import evaluate_financial_evidence
 from agent.query_parser import understand_query
-from agent.tool_selection import select_tool
-from agent.tools.graphrag_tool import retrieve_graph_evidence, retrieve_structured_evidence
+from agent.tool_selection import request_deadline, select_tool
+from agent.tools.graphrag_tool import (
+    retrieve_graph_evidence, retrieve_structured_evidence, retrieve_graph_response, retrieve_structured_response,
+)
 
 @asynccontextmanager
 async def lifespan(application):
     application.state.chroma_warmup = await run_in_threadpool(warm_chroma)
-    yield
+    cache = None
+    refresh = None
+    if os.getenv("KPMG_GRAPHRAG_ENABLED") == "1" and os.getenv("KPMG_COVERAGE_PRECHECK") == "1":
+        cache = CoverageCache()
+        await run_in_threadpool(cache.refresh)
+
+        async def refresh_coverage():
+            while True:
+                await asyncio.sleep(cache.ttl_seconds / 2)
+                await run_in_threadpool(cache.refresh)
+
+        refresh = asyncio.create_task(refresh_coverage())
+    application.state.graph_coverage = cache
+    try:
+        yield
+    finally:
+        application.state.graph_coverage = None
+        if refresh is not None:
+            refresh.cancel()
+            with suppress(asyncio.CancelledError):
+                await refresh
 
 
 app = FastAPI(
@@ -61,6 +89,26 @@ def _evaluate_legacy_fallback(**inputs):
 
 
 @app.post("/query")
+async def query(request: QueryRequest):
+    configured = os.getenv("KPMG_QUERY_DEADLINE_SECONDS")
+    if configured is None:
+        return await run_in_threadpool(query_agent, request)
+    try:
+        seconds = float(configured)
+        if not isfinite(seconds) or seconds <= 0:
+            raise ValueError
+    except ValueError:
+        raise HTTPException(status_code=503, detail="Invalid query deadline configuration") from None
+    token = request_deadline.set(perf_counter() + seconds)
+    try:
+        with anyio.fail_after(seconds):
+            return await anyio.to_thread.run_sync(query_agent, request, abandon_on_cancel=True)
+    except TimeoutError:
+        raise HTTPException(status_code=504, detail="Query exceeded the request deadline") from None
+    finally:
+        request_deadline.reset(token)
+
+
 def query_agent(request: QueryRequest):
     start = perf_counter()
     trace_id = request.trace_id or str(uuid.uuid4())
@@ -87,6 +135,11 @@ def query_agent(request: QueryRequest):
             "fallback_tool": arm,
         }
 
+    cache = getattr(app.state, "graph_coverage", None)
+    if cache is not None:
+        workflow_options["coverage_snapshot"] = cache.snapshot()
+        if "tools" in workflow_options:
+            workflow_options["tools"].update(graph=retrieve_graph_response, structured=retrieve_structured_response)
     try:
         result = run_integrated_agent(
             query=request.query,
