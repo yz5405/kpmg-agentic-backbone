@@ -1,10 +1,14 @@
 """Capability-aware retrieval policy with one alternate backend attempt."""
 
 import re
+from contextvars import ContextVar
 from time import perf_counter
 from urllib.parse import urlsplit
 
 from agent.routing import evaluate_financial_evidence, evaluate_structured_lookup
+
+request_deadline = ContextVar("request_deadline", default=None)
+
 
 _RANKING = re.compile(r"\b(rank|highest|lowest|fastest|net margin|growth rate)\b", re.I)
 _ARITHMETIC = re.compile(r"\b(calculate|compute|add up|sum of|percentage change)\b", re.I)
@@ -130,19 +134,27 @@ def run_tool_selection(state, tools, trace_id, *, route=None):
         if tool not in tools:
             continue
         start = perf_counter()
+        deadline = request_deadline.get()
+        if deadline is not None and start >= deadline:
+            break
         retry_count = 0
-        request = {"query": state["query"], "filters": filters, "top_k": state["top_k"], "trace_id": trace_id}
+        topic = state.get("graph_search_topic") if tool == "graph" else None
+        request = {"query": topic or state["query"], "filters": filters, "top_k": state["top_k"], "trace_id": trace_id}
         try:
             try:
                 result = tools[tool](**request)
             except Exception as exc:
-                if tool != "graph" or type(exc).__name__ != "RetrievalUnavailableError":
+                if deadline is not None or tool != "graph" or type(exc).__name__ != "RetrievalUnavailableError":
                     raise
                 retry_count = 1
                 result = tools[tool](**request)
             rows = result["evidence"] if isinstance(result, dict) else result
             signal = result.get("evidence_status") if isinstance(result, dict) else None
             matched = [row for row in rows if _has_sec_provenance(row) and _matches_filters(row, filters, tool)]
+            if topic:
+                terms = {"competition": r"competit(?:ion|ive(?:ness)?|ors?)|compete(?:s|d)?"}
+                pattern = terms.get(topic, re.escape(topic))
+                matched = [row for row in matched if re.search(rf"\b(?:{pattern})\b", row["text"], re.I)]
             if tool == "graph" and is_subsidiary_lookup(state["query"]):
                 matched = [row for row in matched if _subsidiary_claim_matches(state["query"], row)]
             if intent == "financial" and tool == "structured":
@@ -156,10 +168,19 @@ def run_tool_selection(state, tools, trace_id, *, route=None):
             elif intent == "narrative" and signal != "weak":
                 accepted = matched
             outcome = "accepted" if accepted else "insufficient_evidence" if rows else "no_match"
+            decisions = result.get("decisions", []) if isinstance(result, dict) else []
+            if not accepted and any(d["status"] == "clarify" for d in decisions):
+                outcome = "clarify"
             attempt = {
                 "tool": tool, "outcome": outcome, "evidence_status": signal,
                 "returned_count": len(rows), "accepted_count": len(accepted),
             }
+            if decisions:
+                attempt["backend_decisions"] = [
+                    {key: d.get(key) for key in ("request_id", "status", "reason", "arm", "graphrag_commit")}
+                    | {"returned_count": len(d["results"])}
+                    for d in decisions
+                ]
         except Exception as exc:
             attempt = {"tool": tool, "outcome": "failed", "failure": describe_retrieval_error(exc)}
         attempt["retry_count"] = retry_count
