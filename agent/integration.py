@@ -31,6 +31,8 @@ def run_integrated_agent(
     tools: dict[str, Callable] | None = None,
     trace_id: str | None = None,
     fallback_tool: str = "graphrag",
+    graph_corpus: dict | None = None,
+    coverage_snapshot: dict | None = None,
 ) -> dict:
     """Run the integrated Agentic Backbone workflow.
 
@@ -55,7 +57,7 @@ def run_integrated_agent(
                 )}
         joint_retrieval = partial(
             run_joint_retrieval, trace_id=trace_id, graph_enabled=os.getenv("KPMG_GRAPHRAG_ENABLED") == "1",
-            tools=joint_tools, legacy_arm=legacy_arm,
+            tools=joint_tools, legacy_arm=legacy_arm, graph_corpus=graph_corpus, coverage_snapshot=coverage_snapshot,
         )
 
     # Run LangGraph with actual team implementations.

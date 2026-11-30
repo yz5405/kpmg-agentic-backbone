@@ -30,6 +30,29 @@ def retrieve_graph_evidence(
     return _retrieve_evidence(graph_search, query, filters, top_k, trace_id)
 
 
+def retrieve_graph_response(**request):
+    return _retrieve_response("graph", **request)
+
+
+def retrieve_structured_response(**request):
+    return _retrieve_response("structured", **request)
+
+
+def _retrieve_response(arm, **request):
+    from graphrag import backends, retrieve
+    from graphrag.mcp_server import commit
+
+    decisions = []
+
+    def search(**scope):
+        response = retrieve.search(tool=arm, **scope)
+        decisions.append({**response, "arm": arm, "graphrag_commit": commit()})
+        return response["results"] if response["status"] == "answer" else []
+
+    evidence = _retrieve_evidence(search, **request)
+    return {"evidence": evidence, "decisions": decisions}
+
+
 def _retrieve_evidence(search, query: str, filters: dict | None, top_k: int, trace_id: str | None) -> list[dict]:
     from graphrag.contract import FilterNotSupportedError
 

@@ -4,6 +4,7 @@ import re
 from itertools import product
 from time import perf_counter
 
+from agent.graphrag_coverage import arm_eligibility
 from agent.joint_evidence import financial_inputs, is_quarter_cloud_drivers, quarter_cloud_evidence, scope_annual_evidence
 from agent.tool_selection import _has_sec_provenance, describe_retrieval_error, is_subsidiary_lookup, needs_fiscal_year, run_tool_selection, select_tool
 from agent.query_parser import KNOWN_TICKERS, understand_query
@@ -82,8 +83,8 @@ def _graph_filters(state, precheck):
     return filters
 
 
-def run_joint_retrieval(state, trace_id, graph_enabled, tools=None, *, legacy_arm=None):
-    result = _retrieve(state, trace_id, graph_enabled, tools, legacy_arm)
+def run_joint_retrieval(state, trace_id, graph_enabled, tools=None, *, legacy_arm=None, graph_corpus=None, coverage_snapshot=None):
+    result = _retrieve(state, trace_id, graph_enabled, tools, legacy_arm, graph_corpus, coverage_snapshot)
     if result["status"] != "SUCCESS":
         return result
 
@@ -121,7 +122,7 @@ def run_joint_retrieval(state, trace_id, graph_enabled, tools=None, *, legacy_ar
     return result
 
 
-def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm):
+def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm, graph_corpus, coverage_snapshot):
     started = perf_counter()
     result = {
         "status": "NO_EVIDENCE", "evidence": [], "retrieval_attempts": [],
@@ -140,16 +141,48 @@ def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm):
         primary, intent = select_tool(
             state["query"], None if state["question_type"] == "relationship" else state["question_type"], graph_filters,
         )
+        available_graph_tool = (tools or {}).get("graph")
         tickers = graph_filters.get("ticker") or []
         tickers = {tickers} if isinstance(tickers, str) else set(tickers)
+        # An operator-provided arm snapshot can supersede the old Amazon
+        # exclusion for unscoped questions. Aggregate years and forms in
+        # describe_corpus cannot prove an exact filing-period combination.
+        amazon_available = (
+            tickers == {"AMZN"} and not any(precheck["periods"].values())
+            and graph_corpus and not graph_corpus.get("unavailable")
+            and graph_corpus.get("corpus_version")
+            and any(filer.get("ticker") == "AMZN" and filer.get("cik") == "0001018724"
+                    and filer.get("filings", 0) > 0 for filer in graph_corpus.get("filers", []))
+        )
         if tickers & _PAUSED_GRAPH_TICKERS:
             trace["graph_coverage_status"] = "paused"
             tools = None
-        elif tickers & _GRAPH_FILING_ABSENT:
+        elif tickers & _GRAPH_FILING_ABSENT and not amazon_available:
             trace["graph_coverage_status"] = "no_filing_coverage"
             tools = {name: tool for name, tool in (tools or {}).items() if name != "graph"}
+        elif amazon_available:
+            trace["graph_coverage_status"] = "verified_filing_coverage"
+            trace["graph_corpus_version"] = graph_corpus["corpus_version"]
         elif tickers and tickers <= KNOWN_TICKERS:
             trace["graph_coverage_status"] = "allowlist_only"
+        if coverage_snapshot is not None and graph_enabled and precheck["status"] in {"none", "unresolved"}:
+            candidate = graph_filters.get("ticker")
+            coverage = {}
+            for arm, snapshot in coverage_snapshot.items():
+                expected_cik = "0001018724" if candidate == "AMZN" else None
+                coverage[arm] = {
+                    "status": arm_eligibility(snapshot, candidate, precheck["periods"], expected_cik),
+                    **{key: snapshot.get(key) for key in ("loaded_at", "source", "corpus_version")},
+                }
+            trace["arm_coverage"] = coverage
+            if not tickers & _PAUSED_GRAPH_TICKERS:
+                tools = {name: tool for name, tool in (tools or {}).items()
+                         if name not in coverage or coverage[name]["status"] == "verified_filing_coverage"}
+                # The live Graph snapshot supersedes the historical exclusion.
+                if (graph_tool := available_graph_tool) and coverage.get("graph", {}).get("status") == "verified_filing_coverage":
+                    tools["graph"] = graph_tool
+                if "graph" in coverage:
+                    trace["graph_coverage_status"] = coverage["graph"]["status"]
         if needs_fiscal_year(graph_filters):
             return {**result, "selected_tool": "clarification",
                     "answer": "Which fiscal year should I use for that quarter?"}
@@ -161,6 +194,17 @@ def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm):
                 and not _YOY.search(state["query"])):
             backend = "structured" if intent == "financial" and "structured" in tools else "graph"
             if backend in tools:
+                if backend == "graph" and coverage_snapshot is not None:
+                    # For explicit single-topic claim lookups, keep the user
+                    # question intact and avoid sending issuer/boilerplate
+                    # words into the upstream OR-based full-text search.
+                    topic = re.search(
+                        r"\b(?:claims?|disclosures?)\b.*?\b(?:about|mentioning|on)\s+([a-z][a-z-]+)\s*[?.]?$",
+                        state["query"], re.I,
+                    )
+                    if topic:
+                        graph_state["graph_search_topic"] = topic[1].lower()
+                        trace["graph_search_topic"] = graph_state["graph_search_topic"]
                 alternate = run_tool_selection(
                     graph_state, {backend: tools[backend]}, trace_id, route=(backend, intent),
                 )
@@ -171,8 +215,12 @@ def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm):
                 if alternate["status"] == "ERROR":
                     trace["graph_route_outcome"] = alternate["retrieval_failure"]["type"]
                 if alternate["status"] == "NO_EVIDENCE":
-                    trace["graph_route_outcome"] = "no_matching_evidence"
-                    alternate["answer"] = precheck["message"] + " GraphRAG found no verified evidence for the request."
+                    trace["graph_route_outcome"] = "clarify" if attempt["outcome"] == "clarify" else "no_matching_evidence"
+                    alternate["answer"] = (
+                        "Please clarify which entity or filing you mean."
+                        if attempt["outcome"] == "clarify"
+                        else precheck["message"] + " GraphRAG found no verified evidence for the request."
+                    )
                 return {**result, **alternate}
         if (tools and precheck["status"] != "partial" and primary in {"graph", "structured"} and primary in tools and graph_filters.get("ticker")
                 and not _EXHIBIT.search(state["query"]) and not _YOY.search(state["query"])
