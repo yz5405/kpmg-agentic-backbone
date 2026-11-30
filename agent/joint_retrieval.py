@@ -222,7 +222,16 @@ def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm, graph_corpus, c
                         else precheck["message"] + " GraphRAG found no verified evidence for the request."
                     )
                 return {**result, **alternate}
-        if (tools and precheck["status"] != "partial" and primary in {"graph", "structured"} and primary in tools and graph_filters.get("ticker")
+        periods = precheck["periods"]
+        rag_first_lookup = (
+            primary == "structured" and intent == "financial" and precheck["status"] == "all_hit"
+            and len(subqueries) == 1 and len(periods.get("fiscal_years") or []) == 1
+            and (periods.get("forms") == ["10-K"] or periods.get("fiscal_periods") == ["FY"])
+            and state["question_type"] != "structured_lookup"
+            and not re.search(r"\b(?:structured|duckdb|xbrl)\b", state["query"], re.I)
+            and not _YOY.search(state["query"])
+        )
+        if (tools and not rag_first_lookup and precheck["status"] != "partial" and primary in {"graph", "structured"} and primary in tools and graph_filters.get("ticker")
                 and not _EXHIBIT.search(state["query"]) and not _YOY.search(state["query"])
                 and not is_quarter_cloud_drivers(state["query"])):
             primary_attempt = run_tool_selection(
@@ -236,6 +245,22 @@ def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm, graph_corpus, c
                     or attempt.get("failure", {}).get("type") in {"invalid_request", "unsupported_filter"}):
                 return {**result, **primary_attempt}
         if precheck["status"] in {"none", "unresolved"}:
+            runtime_coverage = trace.get("arm_coverage")
+            if runtime_coverage:
+                states = {arm["status"] for arm in runtime_coverage.values()}
+                if trace.get("graph_coverage_status") == "paused":
+                    outcome, notice = "paused", "GraphRAG is paused for this company."
+                elif "period_unverified" in states or "coverage_unverified" in states:
+                    outcome, notice = "period_unverified", "GraphRAG could not verify coverage for the requested period."
+                elif states & {"coverage_unavailable", "coverage_stale"}:
+                    outcome = "coverage_stale" if "coverage_stale" in states else "coverage_unavailable"
+                    notice = "Current GraphRAG coverage could not be confirmed."
+                elif states == {"no_filing_coverage"}:
+                    outcome, notice = "no_filing_coverage", "No GraphRAG arm reports coverage for this request."
+                else:
+                    outcome, notice = "no_eligible_backend", "No eligible GraphRAG retrieval route was available."
+                trace["graph_route_outcome"] = outcome
+                return {**result, "selected_tool": "direct_reply", "answer": precheck["message"] + " " + notice}
             if graph_enabled and trace.get("graph_coverage_status") == "no_filing_coverage":
                 trace["graph_route_outcome"] = "no_filing_coverage"
                 return {**result, "selected_tool": "direct_reply",
@@ -325,7 +350,14 @@ def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm, graph_corpus, c
         trace["calculation_status"] = result.get("calculation_status", "not_required")
         trace["calculation_reason"] = result.get("calculation_reason")
         fallback = None
-        if (tools and legacy_arm in tools and intent in {"financial", "narrative"}
+        if (rag_first_lookup and tools and "structured" in tools
+                and envelope["evidence_status"] in {"weak", "empty"}
+                and (coverage_snapshot is None or arm_eligibility(
+                    coverage_snapshot.get("structured", {"available": False}),
+                    graph_filters["ticker"], precheck["periods"],
+                ) == "verified_filing_coverage")):
+            fallback = "structured"
+        elif (tools and legacy_arm in tools and not rag_first_lookup and intent in {"financial", "narrative"}
                 and envelope["evidence_status"] in {"weak", "empty"}):
             fallback = legacy_arm
         elif (tools and "graph" in tools and intent == "narrative"

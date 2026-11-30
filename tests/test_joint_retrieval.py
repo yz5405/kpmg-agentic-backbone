@@ -465,3 +465,61 @@ def test_snapshot_routes_only_nonpaused_and_keeps_clarify_candidates_out(rag_int
         assert result["retrieval_attempts"][0]["backend_decisions"][0]["reason"] == "ambiguous"
     else:
         assert result["joint_trace"]["graph_coverage_status"] == "paused"
+
+
+@pytest.mark.parametrize("intent,signal,available,expected", [
+    (None, "ok", None, ["vector"]),
+    (None, "weak", None, ["vector", "structured"]),
+    (None, "empty", False, ["vector"]),
+    ("structured_lookup", "ok", None, ["structured", "vector"]),
+])
+def test_historical_lookup_order(rag_interfaces, intent, signal, available, expected):
+    coverage, vector = rag_interfaces
+    accession = "0001193125-23-000001"
+    coverage.extract_request.return_value = {
+        "companies": ["Microsoft"], "fiscal_years": [2023], "forms": ["10-K"], "fiscal_periods": ["FY"],
+    }
+    coverage.check_coverage.return_value = {
+        "status": "all_hit", "targets": [{"status": "hit", "ticker": "MSFT", "accessions": [accession]}],
+        "entities": [{"ticker": "MSFT"}], "message": "covered",
+    }
+    vector.return_value = {"results": [{
+        "text": "FY2023 revenue disclosure", "form": "10-K", "ticker": "MSFT", "chunk_id": "chunk",
+        "accession_number": accession, "source_url": "https://www.sec.gov/Archives/edgar/data/789019/000119312523000001/",
+        "metadata": {"fiscal_year": 2023},
+    }], "evidence_status": signal, "weak_reasons": []}
+    snapshot = None if available is None else {"structured": {"available": available}}
+    result = run_joint_retrieval({
+        **state("What was Microsoft's revenue in fiscal year 2023 Form 10-K?"),
+        "filters": {"ticker": "MSFT"}, "question_type": intent,
+    }, "history", True, {"structured": Mock(return_value=[])}, coverage_snapshot=snapshot)
+    assert [attempt["tool"] for attempt in result["retrieval_attempts"]] == expected
+    assert result["used_tool"] == "vector"
+    assert result["evidence"][0]["text"] == "FY2023 revenue disclosure"
+
+
+@pytest.mark.parametrize("graph,expected", [
+    ({"available": True, "filers": []}, "no_filing_coverage"),
+    ({"available": False}, "coverage_unavailable"),
+    ({"stale": True}, "coverage_stale"),
+    ({"available": True, "filers": [{"ticker": "WMT", "cik": "0000104169", "filings": 20,
+                                     "fiscal_years": [2025]}]}, "period_unverified"),
+])
+def test_walmart_direct_reply_preserves_coverage_reason(rag_interfaces, graph, expected):
+    coverage, vector = rag_interfaces
+    coverage.extract_request.return_value = {
+        "companies": ["Walmart"], "fiscal_years": [2025], "fiscal_periods": ["FY"],
+    }
+    coverage.check_coverage.return_value = {
+        "status": "unresolved", "targets": [], "entities": [], "message": "Unavailable in RAG.",
+    }
+    backend = Mock()
+    result = run_joint_retrieval({
+        **state("What was Walmart's revenue in fiscal year 2025?"),
+        "filters": {"ticker": "WMT"}, "question_type": None,
+    }, "walmart", True, {"graph": backend, "structured": backend},
+       coverage_snapshot={"graph": graph, "structured": {"available": True, "filers": []}})
+    assert result["selected_tool"] == "direct_reply"
+    assert result["joint_trace"]["graph_route_outcome"] == expected
+    backend.assert_not_called()
+    vector.assert_not_called()
