@@ -1,5 +1,6 @@
 """Coverage-scoped RAG retrieval for the joint integration."""
 
+import os
 import re
 from itertools import product
 from time import perf_counter
@@ -10,6 +11,7 @@ from agent.tool_selection import _has_sec_provenance, describe_retrieval_error, 
 from agent.query_parser import KNOWN_TICKERS, explicit_period_end, fiscal_scopes, understand_query
 from agent.calculator import calculate
 from agent.tools.rag_tool import _to_evidence
+from agent.tools.ownership import enabled as ownership_enabled, ownership_request, retrieve_ownership
 
 _POSSESSIVE = re.compile(r"\b([A-Z][\w-]+)[’']s\b")
 _LATEST_QUARTER = re.compile(r"\b(?:latest|last|most recent)\s+(?:fiscal\s+)?quarter\b", re.I)
@@ -96,7 +98,7 @@ def run_joint_retrieval(state, trace_id, graph_enabled, tools=None, *, legacy_ar
         return result
 
     trace = result["joint_trace"]
-    periods = trace["precheck"]["periods"]
+    periods = trace.get("precheck", {}).get("periods", {})
     dimensions = {
         field: periods[key] for key, field in (
             ("fiscal_years", "fiscal_year"), ("fiscal_periods", "fiscal_period"),
@@ -139,6 +141,14 @@ def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm, graph_corpus, c
     trace = result["joint_trace"]
     primary_attempt = None
     try:
+        graph_snapshot = (coverage_snapshot or {}).get("graph")
+        if graph_enabled and ownership_enabled() and (scope := ownership_request(state["query"])):
+            ownership = retrieve_ownership(*scope, graph_snapshot, trace_id, state["top_k"])
+            attempts = ownership["retrieval_attempts"]
+            trace.update(retrieval_called=bool(attempts), backend_attempts=attempts,
+                         returned_count=attempts[0].get("returned_count", 0) if attempts else 0,
+                         accepted_count=len(ownership["evidence"]))
+            return {**result, **ownership}
         precheck, subqueries = coverage_plan(state)
         trace["precheck"] = precheck
         trace["latency_ms"]["precheck"] = round((perf_counter() - started) * 1000, 2)
@@ -148,6 +158,12 @@ def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm, graph_corpus, c
         primary, intent = select_tool(
             state["query"], None if state["question_type"] == "relationship" else state["question_type"], graph_filters,
         )
+        if (os.getenv("KPMG_CAPABILITY_ROUTING_ENABLED") == "1" and graph_enabled
+                and primary == "vector" and intent == "narrative"
+                and re.match(r"^\s*what (?:specific )?(?:risks?|commitments?) did .+? disclose (?:about|regarding)\b", state["query"], re.I)
+                and graph_snapshot and arm_eligibility(graph_snapshot, graph_filters.get("ticker"),
+                                                       precheck["periods"]) == "verified_filing_coverage"):
+            primary = "graph"
         available_graph_tool = (tools or {}).get("graph")
         tickers = graph_filters.get("ticker") or []
         tickers = {tickers} if isinstance(tickers, str) else set(tickers)
