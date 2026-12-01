@@ -58,7 +58,7 @@ def build_graph(
                 if period_end := explicit_period_end(state["query"]):
                     filters["reporting_period_end"] = period_end
                     # A calendar date does not identify the issuer's fiscal year.
-                    if not re.search(r"\b(?:FY|fiscal year)\s*\d", state["query"], re.I):
+                    if not re.search(r"\b(?:FY|fiscal(?:\s+year)?)(?:\s+Q[1-4])?\s*\d", state["query"], re.I):
                         filters.pop("fiscal_year", None)
                         filters.pop("fiscal_period", None)
             tickers = parsed.get("tickers") or []

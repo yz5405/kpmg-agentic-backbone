@@ -14,6 +14,9 @@ _RANKING = re.compile(r"\b(rank|highest|lowest|fastest|net margin|growth rate)\b
 _ARITHMETIC = re.compile(r"\b(calculate|compute|add up|sum of|percentage change)\b", re.I)
 _NUMERIC = re.compile(r"\b(revenue|income|margin|cash flow|earnings|percent|ratio)\b", re.I)
 _GRAPH_CLAIMS = re.compile(r"\b(claims?|disclosures?)\b.*\b(about|mentioning|on)\b", re.I)
+_DISCLOSURE_LOOKUP = re.compile(
+    r"^\s*(?:find|list|extract|show)\b.*\b(?:risk[- ]factor disclosures?|disclosed commitments?)\b", re.I,
+)
 _SUBSIDIARY = re.compile(r"\b(subsidiar(?:y|ies)|owns|acquired)\b", re.I)
 _TRAVERSAL = re.compile(r"\b(shared|both|connect|relationship|related|path|traverse|across|compare)\b", re.I)
 
@@ -34,7 +37,7 @@ def select_tool(query, question_type, filters):
         if filters.get("ticker") and (filters.get("fiscal_year") or filters.get("reporting_period_end")):
             return "structured", "financial"
         return "vector", "financial"
-    if (_GRAPH_CLAIMS.search(query) or _SUBSIDIARY.search(query)) and not _TRAVERSAL.search(query):
+    if (_GRAPH_CLAIMS.search(query) or _DISCLOSURE_LOOKUP.search(query) or _SUBSIDIARY.search(query)) and not _TRAVERSAL.search(query):
         return "graph", "narrative"
     if question_type == "relationship" or (
         _TRAVERSAL.search(query) and re.search(r"\b(relationship|connect|path|traverse|shared|related)\b", query, re.I)

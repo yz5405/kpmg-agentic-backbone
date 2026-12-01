@@ -228,3 +228,13 @@ def test_api_preserves_graph_claim_provenance(monkeypatch):
     assert (citation["claim_id"], citation["section_id"], citation["retrieval_method"], citation["trace_id"]) == (
         "claim", "s1", "neo4j_fulltext_claim", "claimed",
     )
+
+
+def test_targeted_disclosure_search_can_be_graph_primary():
+    assert select_tool("Find Microsoft's risk-factor disclosures about vendor concentration.", None, {})[0] == "graph"
+    assert select_tool("List Apple's disclosed commitments regarding climate.", None, {})[0] == "graph"
+
+
+def test_general_risk_narrative_and_traversal_do_not_become_graph_primary():
+    assert select_tool("Explain Apple's major risk factors in its latest annual report.", None, {})[0] == "vector"
+    assert select_tool("Find a relationship path connecting Microsoft and Apple subsidiaries.", None, {})[0] != "graph"

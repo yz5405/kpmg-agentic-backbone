@@ -7,7 +7,7 @@ from time import perf_counter
 from agent.graphrag_coverage import arm_eligibility
 from agent.joint_evidence import financial_inputs, is_quarter_cloud_drivers, quarter_cloud_evidence, scope_annual_evidence
 from agent.tool_selection import _has_sec_provenance, describe_retrieval_error, is_subsidiary_lookup, needs_fiscal_year, run_tool_selection, select_tool
-from agent.query_parser import KNOWN_TICKERS, understand_query
+from agent.query_parser import KNOWN_TICKERS, explicit_period_end, fiscal_scopes, understand_query
 from agent.calculator import calculate
 from agent.tools.rag_tool import _to_evidence
 
@@ -27,6 +27,13 @@ def coverage_plan(state):
     question = state["query"]
     request = extract_request(question)
     rule_companies = request.pop("companies") or []
+    years, quarters = fiscal_scopes(question)
+    if years:
+        request["fiscal_years"] = list(dict.fromkeys([*(request.get("fiscal_years") or []), *years]))
+    if quarters:
+        request["fiscal_periods"] = list(dict.fromkeys([*(request.get("fiscal_periods") or []), *quarters]))
+    if not request.get("period_ends") and (end := explicit_period_end(question)):
+        request["period_ends"] = [end]
     parsed = state["filters"].get("ticker") or []
     parsed = [parsed] if isinstance(parsed, str) else list(parsed)
     # Keep the Agent's company ordering and supplement a dropped or misspelled mention.
