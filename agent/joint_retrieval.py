@@ -365,6 +365,11 @@ def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm, graph_corpus, c
                 and re.search(r"\b(?:competiti\w*|disclosure\w*|risk\w*)\b", state["query"], re.I)
                 and (not accepted or envelope["evidence_status"] in {"weak", "empty"})):
             fallback = "graph"
+        if fallback and coverage_snapshot is not None:
+            arm = coverage_snapshot.get(fallback)
+            if arm is not None and (not arm.get("available", True) or arm.get("stale") or arm.get("unavailable")):
+                trace["fallback_coverage_status"] = "coverage_stale" if arm.get("stale") else "coverage_unavailable"
+                fallback = None
         if (fallback and not primary_attempt
                 and not is_quarter_cloud_drivers(state["query"])
                 and precheck["status"] != "partial" and not result.get("calculation_status")):

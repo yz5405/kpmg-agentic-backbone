@@ -523,3 +523,28 @@ def test_walmart_direct_reply_preserves_coverage_reason(rag_interfaces, graph, e
     assert result["joint_trace"]["graph_route_outcome"] == expected
     backend.assert_not_called()
     vector.assert_not_called()
+
+
+@pytest.mark.parametrize("arm,reason", [
+    ({"available": False}, "coverage_unavailable"), ({"stale": True}, "coverage_stale"),
+])
+def test_unavailable_or_stale_graph_skips_vector_fallback(rag_interfaces, arm, reason):
+    coverage, vector = rag_interfaces
+    accession = "0001193125-26-191507"
+    coverage.extract_request.return_value = {"companies": ["Microsoft"]}
+    coverage.check_coverage.return_value = {
+        "status": "all_hit", "targets": [{"ticker": "MSFT", "status": "hit", "accessions": [accession]}],
+        "entities": [{"ticker": "MSFT"}], "message": "covered",
+    }
+    vector.return_value = {"results": [{
+        "text": "A competition risk disclosure.", "form": "10-Q", "ticker": "MSFT",
+        "accession_number": accession, "chunk_id": "c1", "metadata": {},
+        "source_url": "https://www.sec.gov/Archives/edgar/data/789019/000119312526191507/msft.htm",
+    }], "evidence_status": "weak", "weak_reasons": []}
+    graph = Mock()
+    result = run_joint_retrieval({**state("Explain Microsoft competition risks"), "question_type": None},
+                                 "unavailable", True, {"graph": graph}, coverage_snapshot={"graph": arm})
+    graph.assert_not_called()
+    assert result["used_tool"] == "vector"
+    assert result["evidence"][0]["metadata"]["chunk_id"] == "c1"
+    assert result["joint_trace"]["fallback_coverage_status"] == reason
