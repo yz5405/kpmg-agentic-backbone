@@ -81,11 +81,11 @@ def _revenue_fact(row, peers, scope="consolidated"):
             return _quarter_cells(fact, *[_as_date(p[2]) for p in periods], m, scope)
     # Apple's disaggregated revenue table is split from its SEC caption. Require
     # the matching section, rounded unit, exact two quarterly dates and table lead.
-    if m["ticker"] == "AAPL" and scope == "consolidated" and m.get("section_id") and len(lines) > 2:
+    if m["ticker"] == "AAPL" and scope == "consolidated" and m.get("section_id") and not m.get("section_id_is_minted") and len(lines) > 2:
         fact = _fact_row(lines[2:], "total net sales", None)
         for peer in peers:
             pm = peer["metadata"]
-            if pm.get("ticker") != "AAPL" or any(
+            if pm.get("ticker") != "AAPL" or pm.get("section_id_is_minted") or any(
                 pm.get(k) != m.get(k) for k in ("accession_number", "section_id", "reporting_period_end")
             ):
                 continue

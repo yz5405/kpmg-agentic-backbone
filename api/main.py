@@ -158,7 +158,7 @@ def query_agent(request: QueryRequest):
             if source_url:
                 provenance = {
                     key: metadata[key]
-                    for key in ("section_id", "fact_id", "chunk_id", "accession_number", "section", "section_title", "claim_id", "retrieval_method", "trace_id")
+                    for key in ("section_id", "fact_id", "chunk_id", "accession_number", "section", "section_title", "claim_id", "retrieval_method", "trace_id", "section_id_is_minted", "risk_factor_id")
                     if metadata.get(key) is not None
                 }
                 retrieval_citations.append({
