@@ -52,3 +52,22 @@ def test_wrong_filing_citation_abstains(monkeypatch):
     result = compare_risks(SCOPES, filing_verified=lambda _: True, deadline=perf_counter() + 5,
                            retrieve=lambda *_args, **_kwargs: inventory(SCOPES[1], ["theme"]))
     assert result["reason"] == "invalid_provenance"
+
+
+def test_combined_complete_comparison_reuses_current_inventory(monkeypatch):
+    monkeypatch.setenv("KPMG_RISK_COMPARISON_ENABLED", "1")
+    previous = RiskScope("ONE", 2022, "0000000001-22-000001", "1")
+    scopes = (*SCOPES, previous)
+    categories = (["shared", "recent"], ["shared", "peer"], ["shared", "prior"])
+    calls = []
+
+    def retrieve(scope, **_):
+        calls.append(scope)
+        return inventory(scope, categories[scopes.index(scope)])
+
+    result = compare_risks(scopes, filing_verified=lambda _: True, retrieve=retrieve,
+                           deadline=perf_counter() + 5, combined=True)
+    assert calls == list(scopes)
+    assert result["peer"]["left_only"] == ["recent"]
+    assert result["temporal"]["left_only"] == ["prior"]
+    assert result["temporal"]["right_only"] == ["recent"]
