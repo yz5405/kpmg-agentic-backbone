@@ -11,6 +11,7 @@ from agent.tool_selection import _has_sec_provenance, describe_retrieval_error, 
 from agent.query_parser import KNOWN_TICKERS, explicit_period_end, fiscal_scopes, understand_query
 from agent.calculator import calculate
 from agent.joined_disclosure import retrieve_joined_disclosure
+from agent.risk_sample import sample_risk_comparison
 from agent.tools.rag_tool import _to_evidence
 from agent.tools.ownership import enabled as ownership_enabled, ownership_request, retrieve_ownership
 
@@ -151,6 +152,12 @@ def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm, graph_corpus, c
                          returned_count=attempts[0].get("returned_count", 0) if attempts else 0,
                          accepted_count=len(ownership["evidence"]))
             return {**result, **ownership}
+        if graph_enabled and (sample := sample_risk_comparison(
+            state, (tools or {}).get("graph"), graph_snapshot, trace_id,
+        )):
+            trace.update(retrieval_called=bool(sample["retrieval_attempts"]),
+                         accepted_count=len(sample["evidence"]))
+            return {**result, **sample}
         precheck, subqueries = coverage_plan(state)
         trace["precheck"] = precheck
         trace["latency_ms"]["precheck"] = round((perf_counter() - started) * 1000, 2)

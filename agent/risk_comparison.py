@@ -29,13 +29,17 @@ class RiskInventory:
     complete: bool = False
 
 
+def enabled():
+    return os.getenv("KPMG_RISK_COMPARISON_ENABLED") == "1"
+
+
 def compare_risks(scopes, *, filing_verified, retrieve, deadline, theme=None):
     """Retrieve two verified filings, then compare complete sets or cited samples.
 
     The supplied retriever must honor the same absolute monotonic deadline and
     must attest completeness only for a supported inventory interface.
     """
-    if os.getenv("KPMG_RISK_COMPARISON_ENABLED") != "1":
+    if not enabled():
         return {"status": "disabled"}
     if len(scopes) != 2 or scopes[0] == scopes[1]:
         return {"status": "clarify", "reason": "Specify two different company/year filings."}

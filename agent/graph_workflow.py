@@ -293,7 +293,7 @@ def build_graph(
         raise ValueError("Answer generation with GraphRAG requires an evidence evaluator")
 
     def answer_node(state: AgentGraphState) -> dict:
-        if state.get("calculation_status") in {"blocked", "completed"} or state.get("selected_tool") in {"direct_reply", "clarification", "graph_neighbours"}:
+        if state.get("calculation_status") in {"blocked", "completed"} or state.get("selected_tool") in {"direct_reply", "clarification", "graph_neighbours", "graph_risk_comparison"}:
             return {}
         started = perf_counter()
         update = answer_generator(state)

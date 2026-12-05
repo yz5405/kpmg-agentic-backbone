@@ -70,7 +70,7 @@ def _retrieve_evidence(search, query: str, filters: dict | None, top_k: int, tra
     from graphrag.contract import FilterNotSupportedError
 
     retrieval_filters = {key: value for key, value in (filters or {}).items() if value is not None}
-    if retrieval_filters.keys() - {"ticker", "form", "fiscal_year", "fiscal_period", "reporting_period_end", "section"}:
+    if retrieval_filters.keys() - {"ticker", "form", "fiscal_year", "fiscal_period", "reporting_period_end", "section", "accession_number"}:
         raise FilterNotSupportedError("Agent GraphRAG does not support this filter")
     if "section" in retrieval_filters:
         retrieval_filters["section"] = re.sub(r"[\s_-]+", "-", retrieval_filters["section"].strip().lower())
