@@ -38,15 +38,28 @@ def retrieve_structured_response(**request):
     return _retrieve_response("structured", **request)
 
 
-def _retrieve_response(arm, **request):
+def _retrieve_response(arm, *, mcp=None, python_fallback=False, **request):
     from graphrag import backends, retrieve
     from graphrag.mcp_server import commit
+    from agent.tools.graphrag_mcp import MCPUnavailable
 
     decisions = []
 
     def search(**scope):
+        fallback_reason = None
+        if mcp is not None:
+            try:
+                response = mcp.search(arm, **scope)
+            except MCPUnavailable:
+                if not python_fallback:
+                    raise
+                fallback_reason = "mcp_transport_unavailable"
+            else:
+                decisions.append(response)
+                return response["results"] if response["status"] == "answer" else []
         response = retrieve.search(tool=arm, **scope)
-        decisions.append({**response, "arm": arm, "graphrag_commit": commit()})
+        decisions.append({**response, "arm": arm, "graphrag_commit": commit(),
+                          "transport": "python", "fallback_reason": fallback_reason})
         return response["results"] if response["status"] == "answer" else []
 
     evidence = _retrieve_evidence(search, **request)

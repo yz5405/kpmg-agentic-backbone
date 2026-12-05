@@ -10,6 +10,7 @@ from agent.joint_evidence import financial_inputs, is_quarter_cloud_drivers, qua
 from agent.tool_selection import _has_sec_provenance, describe_retrieval_error, is_subsidiary_lookup, needs_fiscal_year, run_tool_selection, select_tool
 from agent.query_parser import KNOWN_TICKERS, explicit_period_end, fiscal_scopes, understand_query
 from agent.calculator import calculate
+from agent.joined_disclosure import retrieve_joined_disclosure
 from agent.tools.rag_tool import _to_evidence
 from agent.tools.ownership import enabled as ownership_enabled, ownership_request, retrieve_ownership
 
@@ -143,7 +144,8 @@ def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm, graph_corpus, c
     try:
         graph_snapshot = (coverage_snapshot or {}).get("graph")
         if graph_enabled and ownership_enabled() and (scope := ownership_request(state["query"])):
-            ownership = retrieve_ownership(*scope, graph_snapshot, trace_id, state["top_k"])
+            reader = (tools or {}).get("ownership")
+            ownership = retrieve_ownership(*scope, graph_snapshot, trace_id, state["top_k"], reader=reader)
             attempts = ownership["retrieval_attempts"]
             trace.update(retrieval_called=bool(attempts), backend_attempts=attempts,
                          returned_count=attempts[0].get("returned_count", 0) if attempts else 0,
@@ -206,6 +208,12 @@ def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm, graph_corpus, c
                     tools["graph"] = graph_tool
                 if "graph" in coverage:
                     trace["graph_coverage_status"] = coverage["graph"]["status"]
+        if graph_enabled and (joined := retrieve_joined_disclosure(graph_state, tools, coverage_snapshot, trace_id)):
+            attempts = joined["retrieval_attempts"]
+            trace.update(retrieval_called=bool(attempts), backend_attempts=attempts,
+                         returned_count=sum(a.get("returned_count", 0) for a in attempts),
+                         accepted_count=len(joined["evidence"]))
+            return {**result, **joined}
         if needs_fiscal_year(graph_filters):
             return {**result, "selected_tool": "clarification",
                     "answer": "Which fiscal year should I use for that quarter?"}

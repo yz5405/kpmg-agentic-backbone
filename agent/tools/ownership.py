@@ -38,7 +38,7 @@ def _read(ticker, year, timeout):
         return neighbours(ticker, relation_types=["OWNS"], depth=1, as_of=str(year), session=ReadSession())
 
 
-def retrieve_ownership(ticker, year, snapshot, trace_id, top_k):
+def retrieve_ownership(ticker, year, snapshot, trace_id, top_k, *, reader=None):
     """Return cited reported relationships, with no inferred edges."""
     tool = "graph_neighbours"
     result = {"selected_tool": tool, "status": "NO_EVIDENCE", "evidence": [],
@@ -53,7 +53,7 @@ def retrieve_ownership(ticker, year, snapshot, trace_id, top_k):
     if timeout <= 0:
         raise TimeoutError("No ownership retrieval time remaining")
     try:
-        found = _read(ticker, year, timeout)
+        found = (reader or _read)(ticker, year, timeout)
     except Exception as exc:
         failure = describe_retrieval_error(exc)
         return {**result, "status": "ERROR", "retrieval_failure": failure,
@@ -92,6 +92,9 @@ def retrieve_ownership(ticker, year, snapshot, trace_id, top_k):
     accepted = evidence[:top_k]
     attempt = {"tool": tool, "outcome": "accepted" if accepted else "missing_fact",
                "returned_count": len(rows), "accepted_count": len(accepted),
+               "transport": found.get("transport", "python"),
+               "graphrag_commit": found.get("graphrag_commit"),
+               "fallback_reason": found.get("fallback_reason"),
                "latency_ms": round((perf_counter() - started) * 1000, 2)}
     result.update(evidence=accepted, retrieval_attempts=[attempt])
     if accepted:

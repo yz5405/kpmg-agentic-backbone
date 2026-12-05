@@ -5,7 +5,7 @@ import anyio
 from contextlib import suppress
 import os
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from functools import partial
 from pathlib import Path
 from time import perf_counter
@@ -18,6 +18,8 @@ from starlette.concurrency import run_in_threadpool
 from agent.answer_node import AnswerConfigurationError
 from agent.chroma_warmup import warm_chroma
 from agent.graphrag_coverage import CoverageCache
+from agent.tools.graphrag_mcp import MCPUnavailable, connect
+from agent.tools.ownership import _read as read_ownership
 from agent.integration import run_integrated_agent
 from agent.tools.rag_tool import retrieve_evidence_result
 from agent.routing import evaluate_financial_evidence
@@ -29,17 +31,47 @@ from agent.tools.graphrag_tool import (
 
 @asynccontextmanager
 async def lifespan(application):
+    with ExitStack() as resources:
+        async with app_services(application, resources):
+            yield
+
+
+@asynccontextmanager
+async def app_services(application, resources):
     application.state.chroma_warmup = await run_in_threadpool(warm_chroma)
     cache = None
     refresh = None
+    backend = os.getenv("KPMG_GRAPHRAG_BACKEND", "python")
+    if backend not in {"python", "mcp", "mcp-with-python-fallback"}:
+        raise ValueError("Invalid GraphRAG backend")
+    mcp = None
+    python_fallback = backend == "mcp-with-python-fallback"
+    if backend != "python" and os.getenv("KPMG_GRAPHRAG_ENABLED") == "1":
+        try:
+            mcp = resources.enter_context(connect(os.environ["KPMG_GRAPHRAG_MCP_SCRIPT"]))
+        except MCPUnavailable:
+            if not python_fallback:
+                raise
+    application.state.graphrag_backend = backend
+    application.state.graphrag_mcp = mcp
+
+    def describe():
+        if mcp is not None:
+            try:
+                return mcp.call("describe_corpus")
+            except MCPUnavailable:
+                if not python_fallback:
+                    raise
+        from graphrag.mcp_server import describe_corpus
+        return describe_corpus()
     if os.getenv("KPMG_GRAPHRAG_ENABLED") == "1" and os.getenv("KPMG_COVERAGE_PRECHECK") == "1":
         cache = CoverageCache()
-        await run_in_threadpool(cache.refresh)
+        await run_in_threadpool(cache.refresh, describe)
 
         async def refresh_coverage():
             while True:
                 await asyncio.sleep(cache.ttl_seconds / 2)
-                await run_in_threadpool(cache.refresh)
+                await run_in_threadpool(cache.refresh, describe)
 
         refresh = asyncio.create_task(refresh_coverage())
     application.state.graph_coverage = cache
@@ -139,7 +171,23 @@ def query_agent(request: QueryRequest):
     if cache is not None:
         workflow_options["coverage_snapshot"] = cache.snapshot()
         if "tools" in workflow_options:
-            workflow_options["tools"].update(graph=retrieve_graph_response, structured=retrieve_structured_response)
+            mcp = getattr(app.state, "graphrag_mcp", None)
+            fallback = getattr(app.state, "graphrag_backend", "python") == "mcp-with-python-fallback"
+            workflow_options["tools"].update(
+                graph=partial(retrieve_graph_response, mcp=mcp, python_fallback=fallback),
+                structured=partial(retrieve_structured_response, mcp=mcp, python_fallback=fallback),
+            )
+            if mcp is not None:
+                def read(ticker, year, timeout):
+                    try:
+                        return mcp.ownership(ticker, year, timeout)
+                    except MCPUnavailable:
+                        if not fallback:
+                            raise
+                    return {**read_ownership(ticker, year, timeout),
+                            "transport": "python", "fallback_reason": "mcp_transport_unavailable"}
+
+                workflow_options["tools"]["ownership"] = read
     try:
         result = run_integrated_agent(
             query=request.query,
@@ -176,6 +224,7 @@ def query_agent(request: QueryRequest):
 
     return {
         "query": request.query,
+        "graphrag_backend": getattr(app.state, "graphrag_backend", "python"),
         "calculation_status": result.get("calculation_status", "not_required"),
         "calculation_reason": result.get("calculation_reason"),
         "chroma_warmup": getattr(app.state, "chroma_warmup", None),

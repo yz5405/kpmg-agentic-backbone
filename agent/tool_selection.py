@@ -180,7 +180,7 @@ def run_tool_selection(state, tools, trace_id, *, route=None):
             }
             if decisions:
                 attempt["backend_decisions"] = [
-                    {key: d.get(key) for key in ("request_id", "status", "reason", "arm", "graphrag_commit")}
+                    {key: d.get(key) for key in ("request_id", "status", "reason", "arm", "graphrag_commit", "transport", "fallback_reason")}
                     | {"returned_count": len(d["results"])}
                     for d in decisions
                 ]

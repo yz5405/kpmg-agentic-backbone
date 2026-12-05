@@ -109,7 +109,7 @@ def _amounts(text, *, evidence=False):
                 yield metric, unit, value, frozenset(_FISCAL_YEAR.findall(clause))
 
 
-def supported_answer_amounts(answer, passages):
+def supported_answer_amounts(answer, passages, *, require_reporting_period=False):
     """Require an exact numeric match in a citation alongside each explicit figure."""
     by_id = {}
     for passage in passages:
@@ -150,12 +150,16 @@ def supported_answer_amounts(answer, passages):
             facts,
             metadata.get("ticker"),
         )
+    checked_amount = False
     for sentence in _SENTENCE.split(answer):
         amounts = set(_amounts(sentence))
         if not amounts:
             continue
+        checked_amount = True
         companies = _companies(sentence)
         dates = _report_dates(sentence)
+        if require_reporting_period and (not dates or any(not unit for _, unit, _, _ in amounts)):
+            return False
         cited = [by_id[int(ref)] for ref in _REFERENCE.findall(sentence)]
         for metric, unit, value, years in amounts:
             if len(years) > 1 or len(dates) > 1 or len(companies) > 1:
@@ -170,4 +174,4 @@ def supported_answer_amounts(answer, passages):
                 for cited_metric, cited_unit, cited_value, source_years, source_dates in source_amounts
             ):
                 return False
-    return True
+    return checked_amount or not require_reporting_period
