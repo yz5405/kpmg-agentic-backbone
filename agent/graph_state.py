@@ -33,6 +33,8 @@ class AgentGraphState(TypedDict):
     status: str
     error: str | None
     logs: list[str]
+    answer_mode: str | None
+    answer_failure: str | None
     answer: str | None
     citations: list[dict[str, Any]]
     model: str | None

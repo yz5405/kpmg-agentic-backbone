@@ -1,14 +1,20 @@
 """Coverage-scoped RAG retrieval for the joint integration."""
 
+import os
 import re
 from itertools import product
 from time import perf_counter
 
+from agent.graphrag_coverage import arm_eligibility
 from agent.joint_evidence import financial_inputs, is_quarter_cloud_drivers, quarter_cloud_evidence, scope_annual_evidence
 from agent.tool_selection import _has_sec_provenance, describe_retrieval_error, is_subsidiary_lookup, needs_fiscal_year, run_tool_selection, select_tool
-from agent.query_parser import KNOWN_TICKERS, understand_query
+from agent.query_parser import KNOWN_TICKERS, explicit_period_end, fiscal_scopes, understand_query
 from agent.calculator import calculate
+from agent.graphrag_usecases import run_usecases
+from agent.joined_disclosure import retrieve_joined_disclosure
+from agent.risk_sample import sample_risk_comparison
 from agent.tools.rag_tool import _to_evidence
+from agent.tools.ownership import enabled as ownership_enabled, ownership_request, retrieve_ownership
 
 _POSSESSIVE = re.compile(r"\b([A-Z][\w-]+)[’']s\b")
 _LATEST_QUARTER = re.compile(r"\b(?:latest|last|most recent)\s+(?:fiscal\s+)?quarter\b", re.I)
@@ -26,6 +32,13 @@ def coverage_plan(state):
     question = state["query"]
     request = extract_request(question)
     rule_companies = request.pop("companies") or []
+    years, quarters = fiscal_scopes(question)
+    if years:
+        request["fiscal_years"] = list(dict.fromkeys([*(request.get("fiscal_years") or []), *years]))
+    if quarters:
+        request["fiscal_periods"] = list(dict.fromkeys([*(request.get("fiscal_periods") or []), *quarters]))
+    if not request.get("period_ends") and (end := explicit_period_end(question)):
+        request["period_ends"] = [end]
     parsed = state["filters"].get("ticker") or []
     parsed = [parsed] if isinstance(parsed, str) else list(parsed)
     # Keep the Agent's company ordering and supplement a dropped or misspelled mention.
@@ -82,13 +95,13 @@ def _graph_filters(state, precheck):
     return filters
 
 
-def run_joint_retrieval(state, trace_id, graph_enabled, tools=None, *, legacy_arm=None):
-    result = _retrieve(state, trace_id, graph_enabled, tools, legacy_arm)
+def run_joint_retrieval(state, trace_id, graph_enabled, tools=None, *, legacy_arm=None, graph_corpus=None, coverage_snapshot=None):
+    result = _retrieve(state, trace_id, graph_enabled, tools, legacy_arm, graph_corpus, coverage_snapshot)
     if result["status"] != "SUCCESS":
         return result
 
     trace = result["joint_trace"]
-    periods = trace["precheck"]["periods"]
+    periods = trace.get("precheck", {}).get("periods", {})
     dimensions = {
         field: periods[key] for key, field in (
             ("fiscal_years", "fiscal_year"), ("fiscal_periods", "fiscal_period"),
@@ -121,7 +134,7 @@ def run_joint_retrieval(state, trace_id, graph_enabled, tools=None, *, legacy_ar
     return result
 
 
-def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm):
+def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm, graph_corpus, coverage_snapshot):
     started = perf_counter()
     result = {
         "status": "NO_EVIDENCE", "evidence": [], "retrieval_attempts": [],
@@ -131,6 +144,23 @@ def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm):
     trace = result["joint_trace"]
     primary_attempt = None
     try:
+        graph_snapshot = (coverage_snapshot or {}).get("graph")
+        if graph_enabled and ownership_enabled() and (scope := ownership_request(state["query"])):
+            reader = (tools or {}).get("ownership")
+            ownership = retrieve_ownership(*scope, graph_snapshot, trace_id, state["top_k"], reader=reader)
+            attempts = ownership["retrieval_attempts"]
+            trace.update(retrieval_called=bool(attempts), backend_attempts=attempts,
+                         returned_count=attempts[0].get("returned_count", 0) if attempts else 0,
+                         accepted_count=len(ownership["evidence"]))
+            return {**result, **ownership}
+        if graph_enabled and (aggregate := run_usecases(state["query"], trace_id)) is not None:
+            return {**result, **aggregate}
+        if graph_enabled and (sample := sample_risk_comparison(
+            state, (tools or {}).get("graph"), graph_snapshot, trace_id,
+        )):
+            trace.update(retrieval_called=bool(sample["retrieval_attempts"]),
+                         accepted_count=len(sample["evidence"]))
+            return {**result, **sample}
         precheck, subqueries = coverage_plan(state)
         trace["precheck"] = precheck
         trace["latency_ms"]["precheck"] = round((perf_counter() - started) * 1000, 2)
@@ -140,16 +170,60 @@ def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm):
         primary, intent = select_tool(
             state["query"], None if state["question_type"] == "relationship" else state["question_type"], graph_filters,
         )
+        if (os.getenv("KPMG_CAPABILITY_ROUTING_ENABLED") == "1" and graph_enabled
+                and primary == "vector" and intent == "narrative"
+                and re.match(r"^\s*what (?:specific )?(?:risks?|commitments?) did .+? disclose (?:about|regarding)\b", state["query"], re.I)
+                and graph_snapshot and arm_eligibility(graph_snapshot, graph_filters.get("ticker"),
+                                                       precheck["periods"]) == "verified_filing_coverage"):
+            primary = "graph"
+        available_graph_tool = (tools or {}).get("graph")
         tickers = graph_filters.get("ticker") or []
         tickers = {tickers} if isinstance(tickers, str) else set(tickers)
+        # An operator-provided arm snapshot can supersede the old Amazon
+        # exclusion for unscoped questions. Aggregate years and forms in
+        # describe_corpus cannot prove an exact filing-period combination.
+        amazon_available = (
+            tickers == {"AMZN"} and not any(precheck["periods"].values())
+            and graph_corpus and not graph_corpus.get("unavailable")
+            and graph_corpus.get("corpus_version")
+            and any(filer.get("ticker") == "AMZN" and filer.get("cik") == "0001018724"
+                    and filer.get("filings", 0) > 0 for filer in graph_corpus.get("filers", []))
+        )
         if tickers & _PAUSED_GRAPH_TICKERS:
             trace["graph_coverage_status"] = "paused"
             tools = None
-        elif tickers & _GRAPH_FILING_ABSENT:
+        elif tickers & _GRAPH_FILING_ABSENT and not amazon_available:
             trace["graph_coverage_status"] = "no_filing_coverage"
             tools = {name: tool for name, tool in (tools or {}).items() if name != "graph"}
+        elif amazon_available:
+            trace["graph_coverage_status"] = "verified_filing_coverage"
+            trace["graph_corpus_version"] = graph_corpus["corpus_version"]
         elif tickers and tickers <= KNOWN_TICKERS:
             trace["graph_coverage_status"] = "allowlist_only"
+        if coverage_snapshot is not None and graph_enabled and precheck["status"] in {"none", "unresolved"}:
+            candidate = graph_filters.get("ticker")
+            coverage = {}
+            for arm, snapshot in coverage_snapshot.items():
+                expected_cik = "0001018724" if candidate == "AMZN" else None
+                coverage[arm] = {
+                    "status": arm_eligibility(snapshot, candidate, precheck["periods"], expected_cik),
+                    **{key: snapshot.get(key) for key in ("loaded_at", "source", "corpus_version")},
+                }
+            trace["arm_coverage"] = coverage
+            if not tickers & _PAUSED_GRAPH_TICKERS:
+                tools = {name: tool for name, tool in (tools or {}).items()
+                         if name not in coverage or coverage[name]["status"] == "verified_filing_coverage"}
+                # The live Graph snapshot supersedes the historical exclusion.
+                if (graph_tool := available_graph_tool) and coverage.get("graph", {}).get("status") == "verified_filing_coverage":
+                    tools["graph"] = graph_tool
+                if "graph" in coverage:
+                    trace["graph_coverage_status"] = coverage["graph"]["status"]
+        if graph_enabled and (joined := retrieve_joined_disclosure(graph_state, tools, coverage_snapshot, trace_id)):
+            attempts = joined["retrieval_attempts"]
+            trace.update(retrieval_called=bool(attempts), backend_attempts=attempts,
+                         returned_count=sum(a.get("returned_count", 0) for a in attempts),
+                         accepted_count=len(joined["evidence"]))
+            return {**result, **joined}
         if needs_fiscal_year(graph_filters):
             return {**result, "selected_tool": "clarification",
                     "answer": "Which fiscal year should I use for that quarter?"}
@@ -161,6 +235,17 @@ def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm):
                 and not _YOY.search(state["query"])):
             backend = "structured" if intent == "financial" and "structured" in tools else "graph"
             if backend in tools:
+                if backend == "graph" and coverage_snapshot is not None:
+                    # For explicit single-topic claim lookups, keep the user
+                    # question intact and avoid sending issuer/boilerplate
+                    # words into the upstream OR-based full-text search.
+                    topic = re.search(
+                        r"\b(?:claims?|disclosures?)\b.*?\b(?:about|mentioning|on)\s+([a-z][a-z-]+)\s*[?.]?$",
+                        state["query"], re.I,
+                    )
+                    if topic:
+                        graph_state["graph_search_topic"] = topic[1].lower()
+                        trace["graph_search_topic"] = graph_state["graph_search_topic"]
                 alternate = run_tool_selection(
                     graph_state, {backend: tools[backend]}, trace_id, route=(backend, intent),
                 )
@@ -171,10 +256,23 @@ def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm):
                 if alternate["status"] == "ERROR":
                     trace["graph_route_outcome"] = alternate["retrieval_failure"]["type"]
                 if alternate["status"] == "NO_EVIDENCE":
-                    trace["graph_route_outcome"] = "no_matching_evidence"
-                    alternate["answer"] = precheck["message"] + " GraphRAG found no verified evidence for the request."
+                    trace["graph_route_outcome"] = "clarify" if attempt["outcome"] == "clarify" else "no_matching_evidence"
+                    alternate["answer"] = (
+                        "Please clarify which entity or filing you mean."
+                        if attempt["outcome"] == "clarify"
+                        else precheck["message"] + " GraphRAG found no verified evidence for the request."
+                    )
                 return {**result, **alternate}
-        if (tools and precheck["status"] != "partial" and primary in {"graph", "structured"} and primary in tools and graph_filters.get("ticker")
+        periods = precheck["periods"]
+        rag_first_lookup = (
+            primary == "structured" and intent == "financial" and precheck["status"] == "all_hit"
+            and len(subqueries) == 1 and len(periods.get("fiscal_years") or []) == 1
+            and (periods.get("forms") == ["10-K"] or periods.get("fiscal_periods") == ["FY"])
+            and state["question_type"] != "structured_lookup"
+            and not re.search(r"\b(?:structured|duckdb|xbrl)\b", state["query"], re.I)
+            and not _YOY.search(state["query"])
+        )
+        if (tools and not rag_first_lookup and precheck["status"] != "partial" and primary in {"graph", "structured"} and primary in tools and graph_filters.get("ticker")
                 and not _EXHIBIT.search(state["query"]) and not _YOY.search(state["query"])
                 and not is_quarter_cloud_drivers(state["query"])):
             primary_attempt = run_tool_selection(
@@ -188,6 +286,22 @@ def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm):
                     or attempt.get("failure", {}).get("type") in {"invalid_request", "unsupported_filter"}):
                 return {**result, **primary_attempt}
         if precheck["status"] in {"none", "unresolved"}:
+            runtime_coverage = trace.get("arm_coverage")
+            if runtime_coverage:
+                states = {arm["status"] for arm in runtime_coverage.values()}
+                if trace.get("graph_coverage_status") == "paused":
+                    outcome, notice = "paused", "GraphRAG is paused for this company."
+                elif "period_unverified" in states or "coverage_unverified" in states:
+                    outcome, notice = "period_unverified", "GraphRAG could not verify coverage for the requested period."
+                elif states & {"coverage_unavailable", "coverage_stale"}:
+                    outcome = "coverage_stale" if "coverage_stale" in states else "coverage_unavailable"
+                    notice = "Current GraphRAG coverage could not be confirmed."
+                elif states == {"no_filing_coverage"}:
+                    outcome, notice = "no_filing_coverage", "No GraphRAG arm reports coverage for this request."
+                else:
+                    outcome, notice = "no_eligible_backend", "No eligible GraphRAG retrieval route was available."
+                trace["graph_route_outcome"] = outcome
+                return {**result, "selected_tool": "direct_reply", "answer": precheck["message"] + " " + notice}
             if graph_enabled and trace.get("graph_coverage_status") == "no_filing_coverage":
                 trace["graph_route_outcome"] = "no_filing_coverage"
                 return {**result, "selected_tool": "direct_reply",
@@ -277,7 +391,14 @@ def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm):
         trace["calculation_status"] = result.get("calculation_status", "not_required")
         trace["calculation_reason"] = result.get("calculation_reason")
         fallback = None
-        if (tools and legacy_arm in tools and intent in {"financial", "narrative"}
+        if (rag_first_lookup and tools and "structured" in tools
+                and envelope["evidence_status"] in {"weak", "empty"}
+                and (coverage_snapshot is None or arm_eligibility(
+                    coverage_snapshot.get("structured", {"available": False}),
+                    graph_filters["ticker"], precheck["periods"],
+                ) == "verified_filing_coverage")):
+            fallback = "structured"
+        elif (tools and legacy_arm in tools and not rag_first_lookup and intent in {"financial", "narrative"}
                 and envelope["evidence_status"] in {"weak", "empty"}):
             fallback = legacy_arm
         elif (tools and "graph" in tools and intent == "narrative"
@@ -285,6 +406,11 @@ def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm):
                 and re.search(r"\b(?:competiti\w*|disclosure\w*|risk\w*)\b", state["query"], re.I)
                 and (not accepted or envelope["evidence_status"] in {"weak", "empty"})):
             fallback = "graph"
+        if fallback and coverage_snapshot is not None:
+            arm = coverage_snapshot.get(fallback)
+            if arm is not None and (not arm.get("available", True) or arm.get("stale") or arm.get("unavailable")):
+                trace["fallback_coverage_status"] = "coverage_stale" if arm.get("stale") else "coverage_unavailable"
+                fallback = None
         if (fallback and not primary_attempt
                 and not is_quarter_cloud_drivers(state["query"])
                 and precheck["status"] != "partial" and not result.get("calculation_status")):

@@ -228,3 +228,32 @@ def test_api_preserves_graph_claim_provenance(monkeypatch):
     assert (citation["claim_id"], citation["section_id"], citation["retrieval_method"], citation["trace_id"]) == (
         "claim", "s1", "neo4j_fulltext_claim", "claimed",
     )
+
+
+def test_api_labels_minted_traversal_citation_and_retains_risk_identifier(monkeypatch):
+    from fastapi.testclient import TestClient
+    import api.main
+
+    metadata = {**ROW["metadata"], "section_id": "0000000000-26-000001:ex-21",
+                "section_id_is_minted": True, "risk_factor_id": "factor-1",
+                "retrieval_method": "neo4j_graph_neighbours"}
+    monkeypatch.setattr(api.main, "run_integrated_agent", lambda **_: {
+        "status": "SUCCESS", "evidence": [{"text": "source evidence", "metadata": metadata}],
+        "joint_trace": {},
+    })
+    result = TestClient(api.main.app).post("/query", json={"query": "Find disclosures"}).json()
+    citation = result["retrieval_citations"][0]
+    assert citation["section_id_is_minted"] is True
+    assert citation["section_id"].endswith(":ex-21")
+    assert citation["risk_factor_id"] == "factor-1"
+    assert citation["retrieval_method"] == "neo4j_graph_neighbours"
+
+
+def test_targeted_disclosure_search_can_be_graph_primary():
+    assert select_tool("Find Microsoft's risk-factor disclosures about vendor concentration.", None, {})[0] == "graph"
+    assert select_tool("List Apple's disclosed commitments regarding climate.", None, {})[0] == "graph"
+
+
+def test_general_risk_narrative_and_traversal_do_not_become_graph_primary():
+    assert select_tool("Explain Apple's major risk factors in its latest annual report.", None, {})[0] == "vector"
+    assert select_tool("Find a relationship path connecting Microsoft and Apple subsidiaries.", None, {})[0] != "graph"

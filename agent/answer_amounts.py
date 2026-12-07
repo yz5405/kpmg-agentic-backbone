@@ -9,6 +9,9 @@ from agent.query_parser import COMPANY_TICKERS, KNOWN_TICKERS
 _REFERENCE = re.compile(r"\[(\d+)\]")
 _FISCAL_YEAR = re.compile(r"\b(?:FY|fiscal year)\s*(\d{4})\b", re.I)
 _SENTENCE = re.compile(r"(?<=[.!?;])\s+(?!\s|\[\d+\])|\n+")
+_ANSWER_SENTENCE = re.compile(r"(?<=[.!?])\s+(?!\s|\[\d+\])|\n+")
+_TRAILING_REFERENCES = re.compile(r"(?P<refs>(?:\[\d+\]\s*)+)[.!?]?\s*$")
+
 _AMOUNT = re.compile(
     r"(?<![\w.,])(?P<sign>[+-])?\s*(?P<currency>US\$|\$|€|£|USD\b|EUR\b|GBP\b|CAD\b|AUD\b)?\s*"
     r"(?P<after_currency_sign>[+-])?(?P<value>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
@@ -37,6 +40,88 @@ _METRIC = re.compile(
 _REPORT_DATE = re.compile(
     r"\b(?:ended|ending|as of)\s+([A-Za-z]+ \d{1,2},? \d{4}|\d{4}-\d{2}-\d{2})\b", re.I,
 )
+
+
+# Recognize an ordered comparison only when each dated amount has its own
+# clause and the sentence ends with a shared citation group.
+_DATED_COMPARISON = re.compile(
+    r"(?P<current>.+?),\s+up from\s+(?P<prior>.+?),"
+    r"\s+reflecting\s+(?P<change>.+?)\s+(?P<refs>(?:\[\d+\]\s*)+)[.!]?",
+    re.I,
+)
+
+
+_IMPLICIT_COMPARISON = re.compile(
+    r"(?P<current>.+?),\s+up from\s+(?P<prior>.+?)\s+in the comparative "
+    r"(?:quarter|period)\s+(?P<refs>(?:\[\d+\]\s*)+)[.!]?", re.I,
+)
+
+
+def _implicit_comparison_claims(sentence, filing_by_id, verified_by_id):
+    match = _IMPLICIT_COMPARISON.fullmatch(sentence.strip())
+    if not match:
+        return None
+    current, prior, refs = match.group("current", "prior", "refs")
+    ids = [int(ref) for ref in _REFERENCE.findall(refs)]
+    filings = {filing_by_id.get(ref, (None, None)) for ref in ids}
+    dates = _report_dates(current)
+    amounts, prior_amounts = list(_amounts(current)), list(_amounts(prior))
+    if (len(filings) != 1 or not all(next(iter(filings))) or len(dates) != 1
+            or _report_dates(prior) or _REFERENCE.search(current + prior)
+            or len(amounts) != 1 or len(prior_amounts) != 1 or not amounts[0][0]
+            or amounts[0][1] != prior_amounts[0][1] or amounts[0][2] <= prior_amounts[0][2]):
+        return None
+    current_date = next(iter(dates))
+    pairs = {
+        (fact["comparative_period_end"], fact["as_reported"], fact["comparative_as_reported"], ref)
+        for ref in ids if (fact := verified_by_id.get(ref))
+        and fact.get("metric") == amounts[0][0] and fact.get("unit") == "USD millions"
+        and fact.get("period_end") == current_date and fact.get("comparative_period_end")
+        and fact.get("as_reported") and fact.get("comparative_as_reported")
+    }
+    if len({pair[:3] for pair in pairs}) != 1:
+        return None
+    prior_date = next(iter(pairs))[0]
+    if prior_date >= current_date:
+        return None
+    pair_refs = "".join(f"[{ref}]" for ref in sorted({pair[3] for pair in pairs}))
+    metric = _METRIC.search(current)[0]
+    return [f"{current} {pair_refs}", f"{metric} {prior} for the period ended {prior_date} {pair_refs}"]
+
+
+def _comparison_claims(sentence, filing_by_id):
+    match = _DATED_COMPARISON.fullmatch(sentence.strip())
+    if not match or len(_report_dates(sentence)) != 2:
+        return [sentence]
+    current, prior, change, refs = match.group("current", "prior", "change", "refs")
+    filings = {filing_by_id.get(int(ref), (None, None)) for ref in _REFERENCE.findall(refs)}
+    if len(filings) != 1 or not all(next(iter(filings))):
+        return [sentence]
+    amounts, prior_amounts = list(_amounts(current)), list(_amounts(prior))
+    current_dates, prior_dates = _report_dates(current), _report_dates(prior)
+    if (len(amounts) != 1 or amounts[0][0] is None or len(prior_amounts) != 1
+            or len(current_dates) != 1 or len(prior_dates) != 1
+            or min(current_dates) <= min(prior_dates)
+            or amounts[0][1] != prior_amounts[0][1] or amounts[0][2] <= prior_amounts[0][2]
+            or _report_dates(change) or _REFERENCE.search(current + prior + change)):
+        return [sentence]
+    metric = _METRIC.search(current)[0]
+    return [f"{current} {refs}", f"{metric} {prior} {refs}", f"{metric} {change} {refs}"]
+
+
+def _answer_clauses(answer, filing_by_id):
+    for sentence in _ANSWER_SENTENCE.split(answer):
+        clauses = _SENTENCE.split(sentence)
+        trailing = _TRAILING_REFERENCES.search(clauses[-1])
+        if len(clauses) > 1 and trailing and not _REFERENCE.search(
+            "; ".join([*clauses[:-1], clauses[-1][:trailing.start()]])
+        ):
+            refs = trailing["refs"]
+            filings = {filing_by_id.get(int(ref), (None, None)) for ref in _REFERENCE.findall(refs)}
+            if (len(filings) == 1 and all(next(iter(filings))) and len(_companies(sentence)) <= 1
+                    and not _report_dates(sentence)):
+                clauses = [*(f"{clause} {refs}" for clause in clauses[:-1]), clauses[-1]]
+        yield from clauses
 
 
 def _report_dates(text):
@@ -109,7 +194,37 @@ def _amounts(text, *, evidence=False):
                 yield metric, unit, value, frozenset(_FISCAL_YEAR.findall(clause))
 
 
-def supported_answer_amounts(answer, passages):
+def _report_durations(text):
+    durations = set()
+    for months, pattern in (
+        (3, r"\b(?:quarter|three[- ]months?)\b"),
+        (6, r"\b(?:half[- ]year|six[- ]months?)\b"),
+        (9, r"\bnine[- ]months?\b"),
+        (12, r"\b(?:annual|full[- ]year|twelve[- ]months?|fiscal year ended)\b"),
+        (0, r"\b(?:year[- ]to[- ]date|YTD)\b"),
+    ):
+        if re.search(pattern, text, re.I):
+            durations.add(months)
+    return durations
+
+
+def _verified_narrative_period(passage):
+    metadata = passage.get("metadata", {})
+    scope = passage.get("narrative_period") or {}
+    end = scope.get("period_end")
+    duration = scope.get("duration_months")
+    if (metadata.get("answer_evidence_role") != "quarter_driver"
+            or metadata.get("form") != "10-Q" or duration != 3
+            or not end or end != metadata.get("reporting_period_end")):
+        return None, None
+    dates = _report_dates(passage["text"])
+    durations = _report_durations(passage["text"])
+    if (dates and dates != {end}) or durations - {duration}:
+        return None, None
+    return end, duration
+
+
+def supported_answer_amounts(answer, passages, *, require_reporting_period=False):
     """Require an exact numeric match in a citation alongside each explicit figure."""
     by_id = {}
     for passage in passages:
@@ -117,6 +232,7 @@ def supported_answer_amounts(answer, passages):
         metadata = passage.get("metadata", {})
         # A filing label is only a fallback for unambiguous prose. Tables
         # without a verified projection do not bind cells to the filing year.
+        scope_end, scope_duration = _verified_narrative_period(passage)
         year = passage.get("fiscal_year")
         default_year = (frozenset({str(year)}) if year is not None
                         and "|" not in text and not _FISCAL_YEAR.search(text) else frozenset())
@@ -132,6 +248,8 @@ def supported_answer_amounts(answer, passages):
                     bound_years = years or default_year
                     if sum(other_metric == metric for other_metric, *_ in amounts) != 1:
                         bound_years = bound_dates = frozenset()
+                    if not dates and scope_end:
+                        bound_dates = frozenset({scope_end})
                     facts.add((metric, unit, value, bound_years, bound_dates))
         # Unprojected table cells preserve their original printed scale, but
         # carry no fiscal year without a verified column/header association.
@@ -149,13 +267,32 @@ def supported_answer_amounts(answer, passages):
         by_id[passage["id"]] = (
             facts,
             metadata.get("ticker"),
+            _report_durations(text) or ({scope_duration} if scope_duration else set()),
         )
-    for sentence in _SENTENCE.split(answer):
+    filing_by_id = {p["id"]: (p.get("metadata", {}).get("ticker"),
+                               p.get("metadata", {}).get("accession_number")) for p in passages}
+    verified_by_id = {p["id"]: p.get("financial_input") or p.get("metadata", {}).get("verified_financial_input")
+                      for p in passages}
+    sentences = []
+    for sentence in _answer_clauses(answer, filing_by_id):
+        if _IMPLICIT_COMPARISON.fullmatch(sentence.strip()):
+            claims = _implicit_comparison_claims(sentence, filing_by_id, verified_by_id)
+            if not claims:
+                return False
+        else:
+            claims = _comparison_claims(sentence, filing_by_id)
+        sentences.extend(claims)
+    checked_amount = False
+    for sentence in sentences:
         amounts = set(_amounts(sentence))
         if not amounts:
             continue
+        checked_amount = True
         companies = _companies(sentence)
         dates = _report_dates(sentence)
+        durations = _report_durations(sentence)
+        if require_reporting_period and (not dates or any(not unit for _, unit, _, _ in amounts)):
+            return False
         cited = [by_id[int(ref)] for ref in _REFERENCE.findall(sentence)]
         for metric, unit, value, years in amounts:
             if len(years) > 1 or len(dates) > 1 or len(companies) > 1:
@@ -165,9 +302,10 @@ def supported_answer_amounts(answer, passages):
                 and (not unit or unit == cited_unit)
                 and (not years or years == source_years)
                 and (not dates or dates == source_dates)
-                for source_amounts, ticker in cited
+                for source_amounts, ticker, source_durations in cited
+                if not source_durations or not durations or durations == source_durations
                 if not companies or ticker in companies
                 for cited_metric, cited_unit, cited_value, source_years, source_dates in source_amounts
             ):
                 return False
-    return True
+    return checked_amount or not require_reporting_period

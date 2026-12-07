@@ -410,3 +410,126 @@ def test_verified_table_values_keep_independent_reporting_dates():
     }}]
     assert supported_answer_amounts("Revenue for the quarter ended March 31, 2024 was $123M [1].", passages)
     assert not supported_answer_amounts("Revenue for the quarter ended March 31, 2025 was $123M [1].", passages)
+
+
+@pytest.mark.parametrize(("current", "prior", "refs", "valid"), [
+    ("$456 million", "$123 million", "[1][2]", True),
+    ("$457 million", "$123 million", "[1][2]", False),
+    ("$123 million", "$456 million", "[1][2]", False),
+    ("$456 million", "$123 million", "[1]", False),
+    ("$456 million", "$123 million", "[2]", False),
+    ("$456 million", "$123 million", "[1][2][3]", False),
+])
+def test_dated_revenue_comparison_checks_each_claim(current, prior, refs, valid):
+    from agent.answer_amounts import supported_answer_amounts
+
+    filings = {"ticker": "MSFT", "accession_number": "fixture"}
+    passages = [
+        {"id": 1, "metadata": filings, "text": "Revenue was reported in USD millions.",
+         "financial_input": {"metric": "revenue", "unit": "USD millions",
+                             "period_end": "2025-03-31", "as_reported": "$456",
+                             "comparative_period_end": "2024-03-31", "comparative_as_reported": "$123"}},
+        {"id": 2, "metadata": filings, "text": "Revenue increased 271%."},
+        {"id": 3, "metadata": {**filings, "ticker": "AAPL"}, "text": "Revenue increased 271%."},
+    ]
+    answer = (f"Revenue for the quarter ended March 31, 2025 was {current}, up from {prior} "
+              f"for the quarter ended March 31, 2024, reflecting a 271% increase {refs}.")
+    assert supported_answer_amounts(answer, passages) is valid
+
+
+@pytest.mark.parametrize(("answer", "valid"), [
+    ("Revenue grew 32%; operating income grew 40% [1].", True),
+    ("Revenue grew 31%; operating income grew 40% [1].", False),
+    ("Revenue grew 40%; operating income grew 40% [1].", False),
+    ("Revenue grew 32%. Operating income grew 40% [1].", False),
+    ("Revenue grew 32%; operating income grew 40% [1][2].", False),
+    ("Revenue grew 32% [1]; operating income grew 40% [1].", True),
+    ("Revenue grew 32%; operating income grew 40% [1]; results followed [1].", False),
+    ("FY2025 revenue grew 32%; operating income grew 40% [1].", False),
+    ("Revenue for the quarter ended March 31, 2025 grew 32%; operating income grew 40% [1].", False),
+])
+def test_shared_trailing_citations_have_sentence_scope(answer, valid):
+    from agent.answer_amounts import supported_answer_amounts
+
+    passages = [
+        {"id": 1, "metadata": {"ticker": "MSFT", "accession_number": "first"},
+         "text": "Revenue grew 32%. Operating income grew 40%."},
+        {"id": 2, "metadata": {"ticker": "AAPL", "accession_number": "second"},
+         "text": "Revenue grew 32%. Operating income grew 40%."},
+    ]
+    assert supported_answer_amounts(answer, passages) is valid
+
+
+@pytest.mark.parametrize(("prior", "reference", "conflict", "valid"), [
+    ("$123 million", "[1]", False, True),
+    ("$124 million", "[1]", False, False),
+    ("$456 million", "[1]", False, False),
+    ("$123 million", "[2]", False, False),
+    ("$123 million", "[1][2]", False, False),
+    ("$123 million", "[1][3]", True, False),
+])
+def test_implicit_comparison_requires_a_verified_cited_pair(prior, reference, conflict, valid):
+    from agent.answer_amounts import supported_answer_amounts
+
+    fact = {"metric": "revenue", "unit": "USD millions",
+            "period_end": "2025-03-31", "as_reported": "$456",
+            "comparative_period_end": "2024-03-31", "comparative_as_reported": "$123"}
+    meta = {"ticker": "MSFT", "accession_number": "filing"}
+    passages = [
+        {"id": 1, "text": "", "metadata": meta, "financial_input": fact},
+        {"id": 2, "text": "", "metadata": {**meta, "ticker": "AAPL"}, "financial_input": fact},
+        {"id": 3, "text": "", "metadata": meta, "financial_input":
+         {**fact, "comparative_period_end": "2023-03-31"} if conflict else fact},
+    ]
+    answer = (f"MSFT revenue for the quarter ended March 31, 2025 was $456 million, "
+              f"up from {prior} in the comparative quarter {reference}.")
+    assert supported_answer_amounts(answer, passages) is valid
+
+
+@pytest.mark.parametrize(("claim_scope", "amount", "evidence", "trusted", "valid"), [
+    ("quarter ended March 31, 2026", "30%", "Revenue increased $7.9 billion or 30%.", True, True),
+    ("nine months ended March 31, 2026", "30%", "Revenue increased $7.9 billion or 30%.", True, False),
+    ("year-to-date ended March 31, 2026", "30%", "Revenue increased 30%.", True, False),
+    ("fiscal year ended March 31, 2026", "30%", "Revenue increased 30%.", True, False),
+    ("quarter ended March 31, 2025", "30%", "Revenue increased 30%.", True, False),
+    ("quarter ended March 31, 2026", "30%", "Revenue for the quarter ended March 31, 2025 increased 30%.", True, False),
+    ("quarter ended March 31, 2026", "30%", "Revenue for the nine months ended March 31, 2026 increased 30%.", True, False),
+    ("quarter ended March 31, 2026", "31%", "Revenue increased 30%.", True, False),
+    ("quarter ended March 31, 2026", "30%", "Revenue increased 30%.", False, False),
+])
+def test_trusted_narrative_quarter_scope(claim_scope, amount, evidence, trusted, valid):
+    from agent.answer_amounts import supported_answer_amounts
+
+    metadata = {"ticker": "MSFT", "form": "10-Q", "reporting_period_end": "2026-03-31",
+                "answer_evidence_role": "quarter_driver"}
+    scope = {"period_end": "2026-03-31", "duration_months": 3} if trusted else {}
+    row = {"id": 1, "text": evidence, "metadata": metadata, "narrative_period": scope}
+    answer = f"Revenue for the {claim_scope} increased {amount} [1]."
+    assert supported_answer_amounts(answer, [row]) is valid
+    assert not supported_answer_amounts(answer.replace("[1]", "[2]"), [
+        row, {"id": 2, "text": evidence, "metadata": metadata},
+    ])
+
+
+def test_failed_generation_returns_only_verified_original_evidence():
+    from agent.graph_workflow import _preserve_evidence_after_answer_error
+
+    valid = {"text": "Original passage.", "metadata": {
+        "ticker": "MSFT", "form": "10-Q", "chunk_id": "fixture",
+        "reporting_period_end": "2026-03-31", "trace_id": "trace", "retrieval_method": "hybrid",
+        "accession_number": "0001193125-26-191507",
+        "source_url": "https://www.sec.gov/Archives/edgar/data/789019/000119312526191507/",
+    }}
+    state = {"status": "SUCCESS", "evidence_status": "ok", "evidence": [
+        {**valid, "derived_context": {"answer_text": "transformed"}},
+        {"text": "Not verified.", "metadata": {}},
+    ]}
+    failure = {"status": "ERROR", "answer": "Rejected answer", "error": "Answer output failed validation"}
+    result = _preserve_evidence_after_answer_error(state, failure)
+    assert result["status"] == "SUCCESS"
+    assert result["answer_mode"] == "evidence_only"
+    assert result["answer"] is None and result["citations"] == []
+    assert result["evidence"] == [valid]
+    assert result["answer_failure"] == failure["error"]
+    assert _preserve_evidence_after_answer_error({**state, "evidence_status": "weak"}, failure) == failure
+    assert _preserve_evidence_after_answer_error({**state, "status": "NO_EVIDENCE"}, failure) == failure

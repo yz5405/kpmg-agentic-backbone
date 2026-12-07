@@ -215,7 +215,11 @@ def test_graph_filters_preserve_multiple_fiscal_years():
     assert filters == {"ticker": ["MSFT", "AAPL"], "fiscal_year": [2024, 2025], "fiscal_period": "Q3"}
 
 
-@pytest.mark.parametrize("graph_reply", [[], ConnectionError()])
+@pytest.mark.parametrize("graph_reply", [
+    [], ConnectionError(), {"evidence": [], "decisions": [{
+        "status": "abstain", "reason": "missing_fact", "request_id": "no-fact", "results": [],
+    }]},
+])
 def test_failed_graph_fallback_preserves_accepted_vector(rag_interfaces, graph_reply):
     coverage, vector = rag_interfaces
     accession = "0001193125-26-191507"
@@ -411,3 +415,162 @@ def test_joint_comparison_only_calculates_explicit_difference(rag_interfaces, qu
         assert "7,886" in result["answer"] and len(result["citations"]) == 2
     else:
         assert result.get("answer") is None
+
+
+@pytest.mark.parametrize("cik,years,expected", [
+    ("0001018724", None, True),
+    ("0001018724", [2026], False),
+    ("0000000000", None, False),
+])
+def test_amazon_exclusion_can_be_overridden_by_arm_snapshot(rag_interfaces, cik, years, expected):
+    coverage, _ = rag_interfaces
+    coverage.extract_request.return_value = {"companies": ["Amazon"], "fiscal_years": years}
+    coverage.check_coverage.return_value = {
+        "status": "unresolved", "targets": [], "entities": [], "message": "Unavailable in RAG.",
+    }
+    graph = Mock(return_value=[])
+    request = {**state("What claims did Amazon disclose about competition?"),
+               "filters": {"ticker": "AMZN"}, "question_type": None}
+    result = run_joint_retrieval(request, "amazon", True, {"graph": graph}, graph_corpus={
+        "corpus_version": "test", "filers": [{"ticker": "AMZN", "cik": cik, "filings": 20}],
+    })
+    assert graph.called == expected
+    assert result["joint_trace"]["graph_route_outcome"] == (
+        "no_matching_evidence" if expected else "no_filing_coverage"
+    )
+
+
+@pytest.mark.parametrize("ticker,expected", [("AMZN", True), ("INTC", False), ("CAH", False)])
+def test_snapshot_routes_only_nonpaused_and_keeps_clarify_candidates_out(rag_interfaces, ticker, expected):
+    coverage, _ = rag_interfaces
+    coverage.extract_request.return_value = {"companies": [ticker]}
+    coverage.check_coverage.return_value = {
+        "status": "unresolved", "targets": [], "entities": [], "message": "Unavailable in RAG.",
+    }
+    graph = Mock(return_value={"evidence": [], "decisions": [{
+        "status": "clarify", "reason": "ambiguous", "request_id": "r1", "arm": "graph",
+        "graphrag_commit": "g1", "results": [{"text": "candidate"}],
+    }]})
+    request = {**state(f"What claims did {ticker} disclose about competition?"),
+               "filters": {"ticker": ticker}, "question_type": None}
+    result = run_joint_retrieval(request, "live", True, {"graph": graph}, coverage_snapshot={
+        "graph": {"available": True, "corpus_version": "current", "filers": [
+            {"ticker": ticker, "cik": "0001018724", "filings": 1}]},
+        "structured": {"available": True, "filers": []},
+    })
+    assert graph.called == expected
+    assert not result["evidence"]
+    if expected:
+        assert result["joint_trace"]["graph_route_outcome"] == "clarify"
+        assert result["retrieval_attempts"][0]["backend_decisions"][0]["reason"] == "ambiguous"
+    else:
+        assert result["joint_trace"]["graph_coverage_status"] == "paused"
+
+
+@pytest.mark.parametrize("intent,signal,available,expected", [
+    (None, "ok", None, ["vector"]),
+    (None, "weak", None, ["vector", "structured"]),
+    (None, "empty", False, ["vector"]),
+    ("structured_lookup", "ok", None, ["structured", "vector"]),
+])
+def test_historical_lookup_order(rag_interfaces, intent, signal, available, expected):
+    coverage, vector = rag_interfaces
+    accession = "0001193125-23-000001"
+    coverage.extract_request.return_value = {
+        "companies": ["Microsoft"], "fiscal_years": [2023], "forms": ["10-K"], "fiscal_periods": ["FY"],
+    }
+    coverage.check_coverage.return_value = {
+        "status": "all_hit", "targets": [{"status": "hit", "ticker": "MSFT", "accessions": [accession]}],
+        "entities": [{"ticker": "MSFT"}], "message": "covered",
+    }
+    vector.return_value = {"results": [{
+        "text": "FY2023 revenue disclosure", "form": "10-K", "ticker": "MSFT", "chunk_id": "chunk",
+        "accession_number": accession, "source_url": "https://www.sec.gov/Archives/edgar/data/789019/000119312523000001/",
+        "metadata": {"fiscal_year": 2023},
+    }], "evidence_status": signal, "weak_reasons": []}
+    snapshot = None if available is None else {"structured": {"available": available}}
+    result = run_joint_retrieval({
+        **state("What was Microsoft's revenue in fiscal year 2023 Form 10-K?"),
+        "filters": {"ticker": "MSFT"}, "question_type": intent,
+    }, "history", True, {"structured": Mock(return_value=[])}, coverage_snapshot=snapshot)
+    assert [attempt["tool"] for attempt in result["retrieval_attempts"]] == expected
+    assert result["used_tool"] == "vector"
+    assert result["evidence"][0]["text"] == "FY2023 revenue disclosure"
+
+
+@pytest.mark.parametrize("graph,expected", [
+    ({"available": True, "filers": []}, "no_filing_coverage"),
+    ({"available": False}, "coverage_unavailable"),
+    ({"stale": True}, "coverage_stale"),
+    ({"available": True, "filers": [{"ticker": "WMT", "cik": "0000104169", "filings": 20,
+                                     "fiscal_years": [2025]}]}, "period_unverified"),
+])
+def test_walmart_direct_reply_preserves_coverage_reason(rag_interfaces, graph, expected):
+    coverage, vector = rag_interfaces
+    coverage.extract_request.return_value = {
+        "companies": ["Walmart"], "fiscal_years": [2025], "fiscal_periods": ["FY"],
+    }
+    coverage.check_coverage.return_value = {
+        "status": "unresolved", "targets": [], "entities": [], "message": "Unavailable in RAG.",
+    }
+    backend = Mock()
+    result = run_joint_retrieval({
+        **state("What was Walmart's revenue in fiscal year 2025?"),
+        "filters": {"ticker": "WMT"}, "question_type": None,
+    }, "walmart", True, {"graph": backend, "structured": backend},
+       coverage_snapshot={"graph": graph, "structured": {"available": True, "filers": []}})
+    assert result["selected_tool"] == "direct_reply"
+    assert result["joint_trace"]["graph_route_outcome"] == expected
+    backend.assert_not_called()
+    vector.assert_not_called()
+
+
+@pytest.mark.parametrize("arm,reason", [
+    ({"available": False}, "coverage_unavailable"), ({"stale": True}, "coverage_stale"),
+])
+def test_unavailable_or_stale_graph_skips_vector_fallback(rag_interfaces, arm, reason):
+    coverage, vector = rag_interfaces
+    accession = "0001193125-26-191507"
+    coverage.extract_request.return_value = {"companies": ["Microsoft"]}
+    coverage.check_coverage.return_value = {
+        "status": "all_hit", "targets": [{"ticker": "MSFT", "status": "hit", "accessions": [accession]}],
+        "entities": [{"ticker": "MSFT"}], "message": "covered",
+    }
+    vector.return_value = {"results": [{
+        "text": "A competition risk disclosure.", "form": "10-Q", "ticker": "MSFT",
+        "accession_number": accession, "chunk_id": "c1", "metadata": {},
+        "source_url": "https://www.sec.gov/Archives/edgar/data/789019/000119312526191507/msft.htm",
+    }], "evidence_status": "weak", "weak_reasons": []}
+    graph = Mock()
+    result = run_joint_retrieval({**state("Explain Microsoft competition risks"), "question_type": None},
+                                 "unavailable", True, {"graph": graph}, coverage_snapshot={"graph": arm})
+    graph.assert_not_called()
+    assert result["used_tool"] == "vector"
+    assert result["evidence"][0]["metadata"]["chunk_id"] == "c1"
+    assert result["joint_trace"]["fallback_coverage_status"] == reason
+
+
+@pytest.mark.parametrize("flag, stale, question, use_graph", [
+    ("1", False, "What specific risks did Microsoft disclose about competition?", True),
+    ("0", False, "What specific risks did Microsoft disclose about competition?", False),
+    ("1", True, "What specific risks did Microsoft disclose about competition?", False),
+    ("1", False, "Explain Microsoft’s major risks in its latest annual report.", False),
+])
+def test_capability_opt_in_requires_targeted_intent_and_current_coverage(
+    monkeypatch, rag_interfaces, flag, stale, question, use_graph,
+):
+    monkeypatch.setenv("KPMG_CAPABILITY_ROUTING_ENABLED", flag)
+    coverage, vector = rag_interfaces
+    coverage.extract_request.return_value = {"companies": ["Microsoft"]}
+    coverage.check_coverage.return_value = {
+        "status": "all_hit", "entities": [{"ticker": "MSFT"}], "message": "ok",
+        "targets": [{"ticker": "MSFT", "status": "hit", "accessions": ["0001193125-26-191507"]}],
+    }
+    vector.return_value = {"results": [], "evidence_status": "ok", "weak_reasons": []}
+    graph = Mock(return_value=[])
+    snapshot = {"graph": {"stale": stale, "filers": [{"ticker": "MSFT", "cik": "0000789019", "filings": 1}]}}
+    result = run_joint_retrieval(
+        {**state(question), "filters": {"ticker": "MSFT"}, "question_type": None},
+        "scope", True, {"graph": graph}, coverage_snapshot=snapshot,
+    )
+    assert result["retrieval_attempts"][0]["tool"] == ("graph" if use_graph else "vector")

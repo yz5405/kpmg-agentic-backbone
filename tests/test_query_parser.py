@@ -102,3 +102,32 @@ def test_no_false_positive_on_metadata():
 def test_no_false_positive_on_pineapple():
     """"apple" must not match inside "pineapple"."""
     assert understand_query("pineapple revenue")["ticker"] is None
+
+
+def test_fiscal_prefix_before_quarter_and_year():
+    assert understand_query("What did Micron report in fiscal Q2 2026?") == {
+        "ticker": "MU", "fiscal_year": 2026, "fiscal_period": "Q2",
+    }
+
+
+def test_company_aliases_preserve_mention_order_and_do_not_override_issuer():
+    parsed = understand_query("Compare AAPL and Microsoft on Azure partnerships.")
+    assert parsed["tickers"] == ["AAPL", "MSFT"]
+    assert understand_query("What did Apple say about Azure?")["ticker"] == "AAPL"
+    assert understand_query("How did Intelligent Cloud perform?")["ticker"] == "MSFT"
+
+
+def test_abbreviated_period_date_is_not_a_fiscal_label():
+    from agent.query_parser import explicit_period_end
+
+    question = "What were Apple's sales for the period ending on Sep 28, 2024?"
+    assert explicit_period_end(question) == "2024-09-28"
+    assert understand_query(question)["fiscal_year"] is None
+
+
+def test_multiple_fiscal_scopes_preserve_distinct_periods():
+    from agent.query_parser import fiscal_scopes
+
+    question = "Compare the first fiscal quarter and Q4 in fiscal 2024 and FY2025."
+    assert fiscal_scopes(question) == ([2024, 2025], ["Q1", "Q4"])
+    assert understand_query(question)["fiscal_year"] is None

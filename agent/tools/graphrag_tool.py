@@ -30,11 +30,47 @@ def retrieve_graph_evidence(
     return _retrieve_evidence(graph_search, query, filters, top_k, trace_id)
 
 
+def retrieve_graph_response(**request):
+    return _retrieve_response("graph", **request)
+
+
+def retrieve_structured_response(**request):
+    return _retrieve_response("structured", **request)
+
+
+def _retrieve_response(arm, *, mcp=None, python_fallback=False, **request):
+    from graphrag import backends, retrieve
+    from graphrag.mcp_server import commit
+    from agent.tools.graphrag_mcp import MCPUnavailable
+
+    decisions = []
+
+    def search(**scope):
+        fallback_reason = None
+        if mcp is not None:
+            try:
+                response = mcp.search(arm, **scope)
+            except MCPUnavailable:
+                if not python_fallback:
+                    raise
+                fallback_reason = "mcp_transport_unavailable"
+            else:
+                decisions.append(response)
+                return response["results"] if response["status"] == "answer" else []
+        response = retrieve.search(tool=arm, **scope)
+        decisions.append({**response, "arm": arm, "graphrag_commit": commit(),
+                          "transport": "python", "fallback_reason": fallback_reason})
+        return response["results"] if response["status"] == "answer" else []
+
+    evidence = _retrieve_evidence(search, **request)
+    return {"evidence": evidence, "decisions": decisions}
+
+
 def _retrieve_evidence(search, query: str, filters: dict | None, top_k: int, trace_id: str | None) -> list[dict]:
     from graphrag.contract import FilterNotSupportedError
 
     retrieval_filters = {key: value for key, value in (filters or {}).items() if value is not None}
-    if retrieval_filters.keys() - {"ticker", "form", "fiscal_year", "fiscal_period", "reporting_period_end", "section"}:
+    if retrieval_filters.keys() - {"ticker", "form", "fiscal_year", "fiscal_period", "reporting_period_end", "section", "accession_number"}:
         raise FilterNotSupportedError("Agent GraphRAG does not support this filter")
     if "section" in retrieval_filters:
         retrieval_filters["section"] = re.sub(r"[\s_-]+", "-", retrieval_filters["section"].strip().lower())
