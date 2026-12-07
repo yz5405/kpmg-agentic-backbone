@@ -22,9 +22,20 @@ answer (string), citation_ids (list of integer evidence IDs).
 For SUCCESS, use inline references such as [1] in the answer and list exactly
 the referenced IDs in citation_ids. At least one valid reference is required.
 If coverage_notice is present, explain the missing coverage.
+For questions about what drove a financial metric's change, lead with the
+overall metric for the requested period and its reported change or growth
+rate when supported. Then explain material contributing components and the
+stated business drivers. Keep component growth rates distinct from the
+overall rate, and cite the evidence for each. Omit unsupported figures.
+Never place two reporting dates in a single sentence. Use a separate cited
+sentence for each period's amount. If the quarter was already stated and
+the growth disclosure has no date in its text, state the reported change
+in a separate cited sentence without repeating the date.
 For financial figures, state the reporting period supported by the cited evidence.
 Put the supporting citation in the same sentence as each figure. Use exact
-reported amounts with their currency or scale, and avoid new calculations.
+reported amounts with their original currency, scale and precision. Do not
+recompute, round, or rescale a reported amount. A calculated figure may only
+be presented as such if it is explicitly supplied as a verified calculation.
 Place references before the sentence-ending punctuation. When the evidence
 gives a verified amount for a requested period, cite that evidence and use
 its exact period-end date and fiscal-year label, if supplied. Write the scale
@@ -154,6 +165,10 @@ class AnswerGenerator:
                 unique_ids = list(dict.fromkeys(ids))
                 cited_passages = [
                     {**passages[i], "financial_input": evidence[i - 1].get("derived_context", {}).get("financial_input"),
+                     "narrative_period": (
+                         evidence[i - 1].get("derived_context", {})
+                         if passages[i]["metadata"].get("answer_evidence_role") == "quarter_driver" else {}
+                     ),
                      "fiscal_year": evidence[i - 1].get("derived_context", {}).get(
                         "evidence_fiscal_year", passages[i]["metadata"].get("fiscal_year"),
                     )}

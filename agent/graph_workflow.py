@@ -18,8 +18,24 @@ from agent.graph_state import (
     AgentGraphState,
     create_graph_state,
 )
-from agent.tool_selection import describe_retrieval_error, run_tool_selection
+from agent.tool_selection import _has_sec_provenance, describe_retrieval_error, run_tool_selection
 from agent.routing import EvidenceEvaluator, determine_status, should_try_graphrag
+
+
+def _preserve_evidence_after_answer_error(state, update):
+    if (update.get("status") != "ERROR" or state.get("status") != "SUCCESS"
+            or state.get("error") or state.get("evidence_status") in {"weak", "empty"}):
+        return update
+    evidence = [
+        {"text": item["text"], "metadata": item["metadata"]}
+        for item in state.get("evidence", [])
+        if isinstance(item.get("text"), str) and item["text"].strip() and _has_sec_provenance(item)
+    ]
+    if not evidence:
+        return update
+    return {**update, "status": "SUCCESS", "error": None, "answer": None,
+            "citations": [], "evidence": evidence, "answer_mode": "evidence_only",
+            "answer_failure": update.get("error")}
 
 
 def build_graph(
@@ -296,7 +312,7 @@ def build_graph(
         if state.get("calculation_status") in {"blocked", "completed"} or state.get("selected_tool") in {"direct_reply", "clarification", "graph_neighbours", "graph_risk_comparison", "graph_usecases"}:
             return {}
         started = perf_counter()
-        update = answer_generator(state)
+        update = _preserve_evidence_after_answer_error(state, answer_generator(state))
         update["answer_ms"] = round((perf_counter() - started) * 1000, 2)
         return {**update, "logs": add_logs(state, "[INFO] Answer generation completed")}
 

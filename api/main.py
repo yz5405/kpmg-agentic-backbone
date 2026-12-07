@@ -249,6 +249,8 @@ def query_agent(request: QueryRequest):
         "filters": result.get("filters", {}),
         "form": result.get("form"),
         "answer": result.get("answer"),
+        "answer_mode": result.get("answer_mode"),
+        "answer_failure": result.get("answer_failure"),
         "query_understanding_mode": result.get("query_understanding_mode"),
         "model": result.get("model"),
         "llm_calls": result.get("llm_calls", 0),
