@@ -10,6 +10,7 @@ from agent.joint_evidence import financial_inputs, is_quarter_cloud_drivers, qua
 from agent.tool_selection import _has_sec_provenance, describe_retrieval_error, is_subsidiary_lookup, needs_fiscal_year, run_tool_selection, select_tool
 from agent.query_parser import KNOWN_TICKERS, explicit_period_end, fiscal_scopes, understand_query
 from agent.calculator import calculate
+from agent.graphrag_usecases import run_usecases
 from agent.joined_disclosure import retrieve_joined_disclosure
 from agent.risk_sample import sample_risk_comparison
 from agent.tools.rag_tool import _to_evidence
@@ -152,6 +153,8 @@ def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm, graph_corpus, c
                          returned_count=attempts[0].get("returned_count", 0) if attempts else 0,
                          accepted_count=len(ownership["evidence"]))
             return {**result, **ownership}
+        if graph_enabled and (aggregate := run_usecases(state["query"], trace_id)) is not None:
+            return {**result, **aggregate}
         if graph_enabled and (sample := sample_risk_comparison(
             state, (tools or {}).get("graph"), graph_snapshot, trace_id,
         )):
