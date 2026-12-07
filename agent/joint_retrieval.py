@@ -26,6 +26,27 @@ _GRAPH_FILING_ABSENT = {"AMZN"}  # Confirmed for the current Neo4j graph only.
 _EXHIBIT = re.compile(r"\bexhibit\s+21\b", re.I)
 
 
+_POSITION = re.compile(
+    r"\b(?:cash and cash equivalents|total assets|total liabilities|shareholders['’]? equity|"
+    r"outstanding (?:debt|shares)|carrying (?:amount|value)|ownership stake)\b", re.I,
+)
+_OWNERSHIP_OR_ACCOUNTING = re.compile(r"\b(?:own|ownership|stake|account for|accounted for|equity method)\b", re.I)
+_CUTOFF = re.compile(
+    r"\b(?:latest|most recent|last available|available|published|filed|known|before|through|since|until|"
+    r"timeline|history|compare|between|versus|changed|evolved)\b", re.I,
+)
+_AS_OF = re.compile(r"\bas of\s+", re.I)
+
+
+def _position_period_end(question):
+    if _CUTOFF.search(question) or len(_AS_OF.findall(question)) != 1:
+        return None
+    investment_position = re.search(r"\binvestments?\b", question, re.I) and _OWNERSHIP_OR_ACCOUNTING.search(question)
+    if _POSITION.search(question) or investment_position:
+        return explicit_period_end(_AS_OF.sub("ended ", question, count=1))
+    return None
+
+
 def coverage_plan(state):
     from rag.coverage import check_coverage, default_index, extract_request
 
@@ -37,7 +58,7 @@ def coverage_plan(state):
         request["fiscal_years"] = list(dict.fromkeys([*(request.get("fiscal_years") or []), *years]))
     if quarters:
         request["fiscal_periods"] = list(dict.fromkeys([*(request.get("fiscal_periods") or []), *quarters]))
-    if not request.get("period_ends") and (end := explicit_period_end(question)):
+    if not request.get("period_ends") and (end := explicit_period_end(question) or _position_period_end(question)):
         request["period_ends"] = [end]
     parsed = state["filters"].get("ticker") or []
     parsed = [parsed] if isinstance(parsed, str) else list(parsed)

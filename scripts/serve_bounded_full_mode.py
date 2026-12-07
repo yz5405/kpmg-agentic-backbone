@@ -1,6 +1,8 @@
 """Local bounded acceptance launcher. Logs only usage and error identifiers."""
 import json, os, sys, threading, time
 from pathlib import Path
+from decimal import Decimal
+from rehearsal_budget import BudgetExceeded, RehearsalBudget
 from agent import answer_node
 
 import httpx
@@ -13,7 +15,11 @@ calls = 0
 stopped = False
 max_completion_tokens = min(2048, int(os.environ.get("KPMG_FULL_MAX_OUTPUT", "2048")))
 max_payload_bytes = min(100_000, int(os.environ.get("KPMG_FULL_MAX_PAYLOAD", "100000")))
-reserved_usd = float(os.environ.get("KPMG_FULL_PRIOR_USD", "0"))
+prior = os.environ.get("KPMG_FULL_PRIOR_USD")
+ledger = RehearsalBudget(
+    Path(os.environ["KPMG_FULL_LEDGER_PATH"]).expanduser(),
+    int(Decimal(prior) * 1_000_000_000) if prior is not None else None,
+)
 model = "gpt-5-mini"
 
 # Opt-in local capture for a single controlled browser run. No HTTP headers,
@@ -44,7 +50,7 @@ answer_node.supported_answer_amounts = capture_validation
 
 class Meter(httpx.HTTPTransport):
     def handle_request(self, request):
-        global calls, stopped, reserved_usd
+        global calls, stopped
         if str(request.url) != os.environ["OPENAI_BASE_URL"].rstrip("/") + "/chat/completions":
             raise CompletionError("Unexpected endpoint")
         body = json.loads(request.read())
@@ -52,17 +58,20 @@ class Meter(httpx.HTTPTransport):
         body.update(max_completion_tokens=max_completion_tokens, reasoning_effort="minimal")
         payload = json.dumps(body).encode()
         with lock:
-            reservation = (len(payload) * .25 + body["max_completion_tokens"] * 2) / 1e6
-            if stopped or calls >= 20 or len(payload) > max_payload_bytes or reserved_usd + reservation > .10:
+            if stopped or calls >= 20 or len(payload) > max_payload_bytes:
                 raise CompletionError("Acceptance limit reached")
-            reserved_usd += reservation
+            try:
+                reservation_id = ledger.reserve(len(payload) * 250 + max_completion_tokens * 2000)
+            except BudgetExceeded as exc:
+                raise CompletionError(str(exc)) from None
             calls += 1
             number = calls
         req = httpx.Request(request.method, request.url, content=payload, extensions=request.extensions,
                             headers={k:v for k,v in request.headers.items() if k.lower()!="content-length"})
         start = time.monotonic()
         stage = "query_understanding" if "Extract financial query parameters" in body["messages"][0]["content"] else "answer_generation"
-        row = {"call":number,"stage":stage,"requested_model":model}
+        row = {"call":number,"stage":stage,"requested_model":model,"reservation_id":reservation_id}
+        actual = None
         try:
             response = super().handle_request(req)
             response.read()
@@ -71,13 +80,15 @@ class Meter(httpx.HTTPTransport):
             row.update(http_status=response.status_code, model=data.get("model"), request_id=response.headers.get("x-request-id"),
                        error_code=(data.get("error") or {}).get("code"))
             if usage:
-                i,o=usage["prompt_tokens"],usage["completion_tokens"]
-                cached=(usage.get("prompt_tokens_details") or {}).get("cached_tokens",0)
-                row.update(input_tokens=i,output_tokens=o,cached_tokens=cached,
-                           estimated_usd=((i-cached)*.25+cached*.025+o*2)/1e6)
+                i, o = usage.get("prompt_tokens"), usage.get("completion_tokens")
+                cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+                if all(type(n) is int and n >= 0 for n in (i, o, cached)) and cached <= i:
+                    actual = (i - cached) * 250 + cached * 25 + o * 2000
+                    row.update(input_tokens=i, output_tokens=o, cached_tokens=cached,
+                               estimated_usd=actual / 1_000_000_000)
             try:
                 if capture_dir and stage == "answer_generation" and response.is_success:
-                    capture(f"answer-completion-{number}.json", {
+                    capture(f"answer-completion-{reservation_id}.json", {
                         "request_id": row["request_id"],
                         "messages": body["messages"],
                         "output": data["choices"][0]["message"]["content"],
@@ -92,6 +103,7 @@ class Meter(httpx.HTTPTransport):
             row["error_type"] = type(exc).__name__
             raise
         finally:
+            ledger.reconcile(reservation_id, actual)
             row["latency_ms"] = round(1000*(time.monotonic()-start),2)
             with lock, out.open("a") as f: f.write(json.dumps(row)+"\n")
 
