@@ -60,9 +60,12 @@ def _render(envelope):
     tool, summary = envelope["tool"], envelope["summary"]
     if tool == "risk_compare":
         only = "; ".join(f'{ticker}: {", ".join(themes) or "none"}' for ticker, themes in summary["only"].items())
-        return f'{len(summary["shared"])} shared primary risk themes. Primary themes specific to one filer in this comparison: {only}.'
+        shared = ", ".join(summary["shared"]) or "none"
+        return (f'{len(summary["shared"])} shared primary risk themes: {shared}. '
+                f"Primary themes specific to one filer in this comparison: {only}.")
     if tool == "risk_change":
-        parts = [f'{label.replace("_", " ").title()}: {", ".join(summary[label]) or "none"}'
+        parts = [f'{label.replace("_", " ").title()}: '
+                 + (", ".join(f"{theme} ({value})" for theme, value in summary[label].items()) or "none")
                  for label in ("appeared", "disappeared", "grew", "shrank", "label_only")]
         return "Risk change between the requested filings. " + ". ".join(parts) + "."
     if tool == "relationships":
