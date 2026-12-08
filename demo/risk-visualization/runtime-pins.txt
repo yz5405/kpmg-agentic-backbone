@@ -1,0 +1,18 @@
+# Versions observed on the validated Mac runtime. Use the approved local
+# dependency environment or resolve these with the pinned teams' requirements.
+Python==3.14.7
+fastapi==0.165.0
+uvicorn==0.54.0
+httpx==0.28.1
+anyio==4.16.0
+pydantic==2.14.4
+langgraph==1.2.24
+langchain-core==1.8.4
+chromadb==1.5.9
+sentence-transformers==5.1.2
+torch==2.15.0
+transformers==4.57.6
+numpy==2.5.5
+neo4j==6.4.1
+duckdb==2.0.1
+certifi==2026.11.20
