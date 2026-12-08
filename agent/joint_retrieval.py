@@ -391,10 +391,15 @@ def _retrieve(state, trace_id, graph_enabled, tools, legacy_arm, graph_corpus, c
         latest_revenue_comparison = (plain_comparison and _LATEST_QUARTER.search(query)
                                      and re.search(r"\brevenue\b", query, re.I))
         if difference or latest_revenue_comparison or yoy or (intent == "unsupported_calculation" and not plain_comparison):
-            accepted = financial_inputs(accepted, state["query"], periods)
-            operation = "yoy" if yoy else "difference" if difference or latest_revenue_comparison else None
+            operation = "difference" if not yoy and (difference or latest_revenue_comparison) else None
+            # A growth phrase does not establish the metric, issuer scope, duration,
+            # or computation requested. Keep the retrieved evidence without calculating.
+            if yoy and accepted:
+                result["answer_mode"] = "evidence_only"
+            if not yoy:
+                accepted = financial_inputs(accepted, state["query"], periods)
             computed = None
-            if precheck["status"] == "all_hit":
+            if operation and precheck["status"] == "all_hit":
                 computed = calculate(accepted, operation, precheck["filters"]["ticker"])
             if computed:
                 trace.update(calculation_status="completed", accepted_count=len(accepted))

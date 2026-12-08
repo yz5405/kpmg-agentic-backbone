@@ -161,7 +161,7 @@ def test_contract_calculator():
     row = {"text": "Revenue | 82,886 | 70,066", "metadata": {
         "ticker": "MSFT", "chunk_id": "example", "verified_financial_input": fact,
     }}
-    assert "18.3%" in calculate([row], "yoy", ["MSFT"])["answer"]
+    assert calculate([row], "yoy", ["MSFT"]) is None
     assert calculate([{**row, "text": "wrong"}], "yoy", ["MSFT"]) is None
     apple = {**row, "metadata": {**row["metadata"], "ticker": "AAPL",
                                 "verified_financial_input": {**fact, "period_end": "2026-06-27"}}}
@@ -574,3 +574,45 @@ def test_capability_opt_in_requires_targeted_intent_and_current_coverage(
         "scope", True, {"graph": graph}, coverage_snapshot=snapshot,
     )
     assert result["retrieval_attempts"][0]["tool"] == ("graph" if use_graph else "vector")
+
+
+@pytest.mark.parametrize("question", [
+    "How did Microsoft's cloud subscription revenue grow year over year?",
+    "Calculate Microsoft's year-over-year revenue growth for the first half.",
+])
+def test_growth_stays_evidence_only_without_reaching_calculator_or_generation(
+    monkeypatch, rag_interfaces, question,
+):
+    from agent.graph_workflow import run_graph_agent
+    from agent.routing import determine_status
+
+    coverage, search = rag_interfaces
+    accession = "0001193125-26-191507"
+    coverage.extract_request.return_value = {"companies": ["Microsoft"], "period_ends": ["2026-03-31"]}
+    coverage.check_coverage.return_value = {
+        "status": "all_hit", "entities": [], "message": "ok",
+        "targets": [{"ticker": "MSFT", "status": "hit", "accessions": [accession]}],
+    }
+    source = {"ticker": "MSFT", "form": "10-Q", "accession_number": accession, "chunk_id": "revenue-table",
+              "source_url": "https://www.sec.gov/Archives/edgar/data/789019/000119312526191507/test.htm",
+              "metadata": {}, "text": "Consolidated revenue | 82,886 | 70,066"}
+    search.return_value = {"results": [source], "evidence_status": "ok", "weak_reasons": []}
+    calculator = Mock(side_effect=AssertionError("calculator called"))
+    generator = Mock(side_effect=AssertionError("generator called"))
+    monkeypatch.setattr("agent.joint_retrieval.calculate", calculator)
+
+    result = run_graph_agent(
+        query=question, top_k=15, parser=lambda _: {"ticker": "MSFT", "question_type": "comparison"},
+        retriever=Mock(), router=determine_status, answer_generator=generator, trace_id="growth",
+        joint_retrieval=lambda graph_state: run_joint_retrieval(graph_state, "growth", False),
+    )
+
+    assert result["status"] == "SUCCESS"
+    assert result["calculation_status"] == "blocked"
+    assert result["answer_mode"] == "evidence_only"
+    assert not result["answer"]
+    assert result["evidence"][0]["text"] == source["text"]
+    assert result["evidence"][0]["metadata"]["source_url"] == source["source_url"]
+    search.assert_called_once()
+    calculator.assert_not_called()
+    generator.assert_not_called()

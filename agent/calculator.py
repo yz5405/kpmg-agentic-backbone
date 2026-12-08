@@ -4,7 +4,7 @@ from decimal import Decimal
 
 
 def calculate(rows, operation, tickers):
-    if operation not in {"yoy", "difference"} or len(tickers) != (1 if operation == "yoy" else 2):
+    if operation != "difference" or len(tickers) != 2:
         return None
     selected = []
     for ticker in tickers:
@@ -26,23 +26,14 @@ def calculate(rows, operation, tickers):
         return Decimal(value.replace("$", "").replace(",", "").strip())
 
     current = amount(first["as_reported"])
-    if operation == "yoy":
-        prior = amount(first["comparative_as_reported"])
-        if prior <= 0:
-            return None
-        value = (current - prior) / prior * 100
-        answer = (f"{selected[0][0]} revenue grew {value:.1f}% year over year, from "
-                  f"{prior:,} to {current:,} {first['unit']} "
-                  f"({first['comparative_period_end']} to {first['period_end']}).")
-    else:
-        second = selected[1][1]
-        if any(first[key] != second[key] for key in keys[:4]):
-            return None
-        previous = amount(second["as_reported"])
-        answer = (f"{selected[0][0]} reported {current:,} {first['unit']} for the quarter ended "
-                  f"{first['period_end']}. {selected[1][0]} reported {previous:,} {second['unit']} "
-                  f"for the quarter ended {second['period_end']}. The absolute difference was "
-                  f"{abs(current - previous):,} {first['unit']}.")
+    second = selected[1][1]
+    if any(first[key] != second[key] for key in keys[:4]):
+        return None
+    previous = amount(second["as_reported"])
+    answer = (f"{selected[0][0]} reported {current:,} {first['unit']} for the quarter ended "
+              f"{first['period_end']}. {selected[1][0]} reported {previous:,} {second['unit']} "
+              f"for the quarter ended {second['period_end']}. The absolute difference was "
+              f"{abs(current - previous):,} {first['unit']}.")
     citations = []
     for _, fact, row in selected:
         citations.append({**row["metadata"], "text": row["text"]})
