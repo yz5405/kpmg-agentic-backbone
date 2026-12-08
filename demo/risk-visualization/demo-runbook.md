@@ -16,3 +16,9 @@ Follow [the release setup instructions](README.md) with the existing approved cr
 **Peer risk** · “Compare primary risk themes for Microsoft and Apple in FY2025.” Use only after the mandatory sequence, if time allows. Successful responses can display shared and issuer-specific themes, with citations for each company. The GraphRAG aggregate has an intermittent failure. If the request fails, continue the presentation. The chart stays hidden when the current response supplies no complete aggregate. The prior retrieval-mode pass does not guarantee live Full-mode availability.
 
 If port 8791 becomes unavailable, move to port 8778 using its existing configuration. State that the fallback UI does not show the new dashboard. Preserve the failed responses and avoid rerunning a failed question to change the acceptance result.
+
+## Calculator safety update
+
+The isolated Full-mode safety gate passed all eight requests. Apple returned the validated net-sales figure and McKesson rendered the live chart with SEC evidence. Five previously misrouted growth questions and one formerly supported YoY calculation returned filing evidence only. The demo now withholds deterministic YoY figures until the requested metric, issuer scope, and reporting periods can be bound to the calculation. The verified two-company difference remains available. The Microsoft–Apple peer-risk preset remains optional because of the previously observed intermittent aggregate failure.
+
+The safety run used `9b2906785a6b7ba77b7b39a66de9e1ae8418e339`. Its 272 offline regression passes and eight targeted browser results measure the safety change. The original evaluation commits and scoring remain the reference for overall accuracy.

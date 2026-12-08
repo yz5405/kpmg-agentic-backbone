@@ -21,8 +21,8 @@ fi
 : "${OPENAI_API_KEY:?Load the approved project credential privately}"
 [[ "$NEO4J_URI" =~ ^(neo4j|bolt)\+s:// ]] || { echo "Neo4j must use verified TLS." >&2; exit 2; }
 [[ -s "$KPMG_FULL_LEDGER_PATH" && -f "$MSFT_FACT_DB_PATH" ]] || exit 2
-git -C "$agent" merge-base --is-ancestor dd86e490e9fa29789f5fb623ee1c1c15f65d9e88 HEAD
-git -C "$agent" diff --quiet dd86e490e9fa29789f5fb623ee1c1c15f65d9e88 -- agent api scripts requirements-agent.txt requirements-answer.txt
+git -C "$agent" merge-base --is-ancestor 9b2906785a6b7ba77b7b39a66de9e1ae8418e339 HEAD
+git -C "$agent" diff --quiet 9b2906785a6b7ba77b7b39a66de9e1ae8418e339 -- agent api scripts requirements-agent.txt requirements-answer.txt
 test "$(git -C "$KPMG_RAG_SOURCE" rev-parse HEAD)" = 68c891320b929a7ffd774dd645f1439cfacad71a
 test "$(git -C "$KPMG_GRAPHRAG_SOURCE" rev-parse HEAD)" = 2393729c30056454d39bea7ebe4e07bfc43a7186
 python="${KPMG_PYTHON:-python3}"

@@ -38,3 +38,7 @@ The source package excludes credentials, indexes, databases, ledgers, provider o
 Use [the demo runbook](demo-runbook.md). Apple FY2024 net sales and McKesson AI risk evolution are mandatory and passed the final live run. Microsoft–Apple peer risk is optional. Its chart remains supported when the API returns a complete result. The peer-risk request failed at the backend during final live acceptance and produced no chart or citations. The unmodified acceptance records, screenshots, and usage stay with the internal handoff.
 
 For setup, copy `release.env.example` to a private location, fill in the paths, and load it with `set -a` enabled. Load the private Neo4j and model configuration separately. Keep the example file free of real paths and secrets.
+
+## Calculator safety revision
+
+The release includes the verified calculator safety change at `9b2906785a6b7ba77b7b39a66de9e1ae8418e339`. The launcher now pins the Agent runtime to that safety revision or a documentation-only descendant. YoY requests on the affected path return verified filing excerpts when available and abstain otherwise. Numerical and citation acceptance rules remain strict.
